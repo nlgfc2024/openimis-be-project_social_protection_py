@@ -54,6 +54,7 @@ class CreateProjectInputType(OpenIMISMutation.Input):
     location_id = graphene.ID(required=False)
     target_beneficiaries = graphene.Int(required=False)
     working_days = graphene.Int(required=False)
+    module_ids = graphene.List(graphene.NonNull(graphene.UUID), required=False)
     allows_multiple_enrollments = graphene.Boolean(required=False)
     micro_catchment_id = graphene.ID(required=False)
     hotspot_id = graphene.ID(required=False)
@@ -181,6 +182,7 @@ class UpdateProjectInputType(OpenIMISMutation.Input):
     location_id = graphene.ID(required=False)
     target_beneficiaries = graphene.Int(required=False)
     working_days = graphene.Int(required=False)
+    module_ids = graphene.List(graphene.NonNull(graphene.UUID), required=False)
     allows_multiple_enrollments = graphene.Boolean(required=False)
     # Malawi (sprint) fields
     micro_catchment_id = graphene.ID(required=False)

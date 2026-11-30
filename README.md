@@ -66,8 +66,9 @@ values overwritten when a deployment default changes.
 
 ## Training topic lists
 
-TRAINING input accepts no module list, work Activity or manually entered working
-days. Creation includes every live module linked to the programme, ordered by
+TRAINING input accepts an optional `moduleIds` list when the programme's
+`training_form.fields.trainingModules` rule is visible and editable. Omitted
+selection on creation includes every live module linked to the programme, ordered by
 catalogue name and ID, and every live topic in module order. Programmes without
 modules, or with a module without topics, are rejected. WORK keeps its Activity
 and working-day requirements.
@@ -78,7 +79,11 @@ links from current and historical rows; topic links and sequence are preserved.
 Topic code/name and module name are read from the linked catalogue topic/activity,
 so renames appear on existing Trainings. Adding/removing/reordering catalogue
 topics, adding programme modules and unrelated Training updates never change an
-existing Training's membership or attendance-column order. Soft-deleted catalogue
+existing Training's membership or attendance-column order. An explicit change to
+module selection rebuilds the topic list and derived count before attendance,
+soft-deleting the old links with audit history. Any recorded attendance (including
+cleared ticks) permanently locks selection. Unchanged selections never rebuild
+topics. Hidden/read-only module rules reject selection changes. Soft-deleted catalogue
 topics retain their existing Training links. A Training's programme cannot be
 changed after creation, and legacy Trainings are never silently backfilled.
 
