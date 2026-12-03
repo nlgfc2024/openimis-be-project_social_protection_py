@@ -1,4 +1,4 @@
-"""Fixed Training topic membership/order with labels read from the catalogue."""
+"""Configurable module selection, with topic sequences locked by attendance."""
 from collections import OrderedDict
 
 from django.core.exceptions import ValidationError
@@ -20,11 +20,13 @@ def has_training_attendance(project):
 
 
 def prepare_training_topics(data, project=None):
-    """Select all programme topics on create; never rebuild an existing list."""
-    if 'module_ids' in data:
-        raise ValidationError(_('Training modules are determined by the programme and cannot be supplied.'))
+    """Default to programme modules; allow configured changes before attendance."""
+    supplied = 'module_ids' in data
+    selected = data.pop('module_ids', None)
     project_type = project.project_type if project else data['project_type']
     if project_type != 'TRAINING':
+        if supplied:
+            raise ValidationError(_('Module selection is only supported for Training.'))
         return None
     if 'working_days' in data:
         raise ValidationError(_('Training working days is derived from its topics and cannot be supplied.'))
@@ -37,12 +39,42 @@ def prepare_training_topics(data, project=None):
     if project is not None:
         if str(plan_id) != str(project.benefit_plan_id):
             raise ValidationError(_('The programme cannot change after the Training topic list is created.'))
-        return None
+        if not supplied:
+            return None
+
+    if supplied:
+        from uuid import UUID
+        try:
+            if not isinstance(selected, (list, tuple)) or not selected:
+                raise ValueError()
+            selected = [str(UUID(str(identity))) for identity in selected]
+            if len(set(selected)) != len(selected):
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValidationError(_('Select one or more distinct training modules.')) from error
+        if project is not None:
+            current = {str(row['id']) for row in training_modules(project)}
+            # Ordinary saves must not rebuild a topic list after catalogue changes.
+            if set(selected) == current:
+                return None
+            if has_training_attendance(project):
+                raise ValidationError(_('Training modules cannot change after attendance has been recorded.'))
+        from project_social_protection.training_form_config import get_training_form
+        from social_protection.models import BenefitPlan
+        plan = project.benefit_plan if project else data.get('benefit_plan')
+        plan = plan or BenefitPlan.objects.get(pk=plan_id)
+        rule = get_training_form(plan)['fields']['trainingModules']
+        if rule['readOnly'] or not rule['visible']:
+            raise ValidationError(_('Training modules are read-only in the Training form configuration.'))
 
     # Lock modules in the same stable order as catalogue writes, then apply the
     # catalogue display order when assigning the Training's immutable sequence.
-    modules = list(Activity.objects.select_for_update().filter(
-        is_deleted=False, benefit_plans__pk=plan_id).order_by('pk'))
+    available = Activity.objects.filter(is_deleted=False, benefit_plans__pk=plan_id)
+    if supplied:
+        available = available.filter(pk__in=selected)
+    modules = list(available.select_for_update().order_by('pk'))
+    if supplied and {str(module.pk) for module in modules} != set(selected):
+        raise ValidationError(_('Selected training modules must be active and linked to this programme.'))
     if not modules:
         raise ValidationError(_('The programme has no training modules. Configure its modules first.'))
     locked = {module.pk: module for module in modules}
@@ -64,8 +96,13 @@ def prepare_training_topics(data, project=None):
 def save_training_topics(project, rows, user):
     if rows is None:
         return
-    if project.training_topics.exists():
-        raise ValidationError(_('A Training topic list cannot be replaced.'))
+    existing = list(project.training_topics.filter(is_deleted=False))
+    if existing:
+        if has_training_attendance(project):
+            raise ValidationError(_('Training modules cannot change after attendance has been recorded.'))
+        # Vacate active unique positions, retaining the previous links and audit history.
+        ProjectTopic.bulk_save([{'id': link.pk, 'is_deleted': True} for link in existing],
+                               user, include_deleted=True)
     for sequence, row in enumerate(rows, start=1):
         ProjectTopic(project=project, sequence=sequence, **row).save(user=user)
 

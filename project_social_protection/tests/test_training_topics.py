@@ -61,13 +61,34 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         self.assertEqual([row[1] for row in self.snapshot(project)], ['E01', 'E02', 'B01'])
         self.assertTrue(all(topic.history.exists() for topic in project.training_topics.all()))
 
-    def test_explicit_module_selection_is_rejected_on_create_and_update(self):
-        self.assertFalse(self.create_result(module_ids=[self.b_module.pk])['success'])
-        project = self.create()
-        original = self.snapshot(project)
-        self.assertFalse(ProjectService(self.admin).update({'id': project.pk, 'module_ids': [self.a_module.pk]})['success'])
-        self.assertEqual(self.snapshot(project), original)
-        self.assertEqual(project.working_days, 3)
+    def test_explicit_selection_creates_and_updates_topics_before_attendance(self):
+        project = self.create(module_ids=[self.b_module.pk])
+        self.assertEqual(project.working_days, 1)
+        self.assertEqual([row[1] for row in self.snapshot(project)], ['B01'])
+        old_ids = list(project.training_topics.values_list('pk', flat=True))
+        self.assertTrue(ProjectService(self.admin).update({
+            'id': project.pk, 'module_ids': [self.a_module.pk]})['success'])
+        project.refresh_from_db()
+        self.assertEqual(project.working_days, 2)
+        self.assertEqual([row[1] for row in self.snapshot(project)], ['E01', 'E02'])
+        self.assertFalse(ProjectTopic.objects.filter(pk__in=old_ids, is_deleted=False).exists())
+        self.assertTrue(ProjectTopic.history.filter(id__in=old_ids, is_deleted=True).exists())
+
+    def test_programme_configuration_controls_module_selection(self):
+        fields = {'microCatchment': {'required': False}, 'hotspot': {'required': False},
+                  'trainingModules': {'readOnly': True}}
+        with patch.object(ProjectSocialProtectionConfig, 'training_form', {'fields': fields,
+                'programs': {str(self.plan.code): {'fields': {'trainingModules': {'readOnly': False}}}}}):
+            project = self.create(module_ids=[self.a_module.pk])
+            self.assertEqual(project.working_days, 2)
+        for rule in ({'readOnly': True}, {'visible': False}):
+            with patch.object(ProjectSocialProtectionConfig, 'training_form', {'fields': {
+                    **fields, 'trainingModules': rule}}):
+                self.assertFalse(self.create_result(name='Read only', module_ids=[self.b_module.pk])['success'])
+                self.assertFalse(ProjectService(self.admin).update({
+                    'id': project.pk, 'module_ids': [self.b_module.pk]})['success'])
+                self.assertTrue(ProjectService(self.admin).update({
+                    'id': project.pk, 'module_ids': [self.a_module.pk], 'name': 'Allowed rename'})['success'])
 
     def test_empty_duplicate_unlinked_and_deleted_modules_are_rejected(self):
         foreign = self.catalogue.save('Other programme', [self.group_plan.pk], [{'code': 'X01', 'name': 'Other'}])
@@ -123,8 +144,8 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         self.assertTrue(has_training_attendance(project))
         change = ProjectService(self.admin).update({'id': project.pk, 'module_ids': [self.b_module.pk]})
         self.assertFalse(change['success'])
-        self.assertIn('cannot be supplied', str(change))
-        self.assertFalse(ProjectService(self.admin).update({'id': project.pk,
+        self.assertIn('after attendance', str(change))
+        self.assertTrue(ProjectService(self.admin).update({'id': project.pk,
             'module_ids': [self.a_module.pk, self.b_module.pk], 'name': 'Renamed'})['success'])
         service.bulk_update_time_entries({'time_entries': [
             {'enrollment_id': str(enrollment.pk), 'day_number': 1, 'clear': True}]})
@@ -204,19 +225,44 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         self.assertIsNone(result.errors, result.errors)
         node = result.data['project']['edges'][0]['node']
         self.assertEqual(node['workingDays'], 3)
-        self.assertTrue(node['trainingModulesLocked'])
+        self.assertFalse(node['trainingModulesLocked'])
         self.assertEqual([row['code'] for row in node['trainingTopics']], ['E01', 'E02', 'B01'])
         self.assertEqual(len(node['trainingModules']), 2)
         self.assertEqual(len(result.data['beneficiaryProjectEnrollment']['edges'][0]['node']['moduleCompletion']), 2)
+        BeneficiaryProjectTimeEntry(enrollment=enrollment, day_number=1, percent_complete=0).save(user=self.admin)
+        locked = graphene.Schema(query=Query).execute('''query($id: ID!) {
+          project(id: $id) {edges {node {trainingModulesLocked}}}
+        }''', variable_values={'id': str(project.pk)}, context_value=request)
+        self.assertIsNone(locked.errors, locked.errors)
+        self.assertTrue(locked.data['project']['edges'][0]['node']['trainingModulesLocked'])
 
-    def test_topic_list_is_fixed_before_attendance_and_inputs_have_no_module_list(self):
+    def test_module_inputs_exist_but_programme_cannot_change(self):
         from project_social_protection.gql_mutations import CreateProjectInputType, UpdateProjectInputType
-        self.assertFalse(hasattr(CreateProjectInputType, 'module_ids'))
-        self.assertFalse(hasattr(UpdateProjectInputType, 'module_ids'))
+        self.assertTrue(hasattr(CreateProjectInputType, 'module_ids'))
+        self.assertTrue(hasattr(UpdateProjectInputType, 'module_ids'))
         project = self.create()
         original = list(project.training_topics.values_list('pk', 'topic_id', 'sequence'))
         self.assertFalse(ProjectService(self.admin).update({'id': project.pk, 'benefit_plan': self.group_plan})['success'])
         self.assertEqual(list(project.training_topics.values_list('pk', 'topic_id', 'sequence')), original)
+
+    def test_unchanged_selection_does_not_refresh_catalogue_topics(self):
+        project = self.create()
+        original = self.snapshot(project)
+        topics = [{'id': topic.pk, 'code': topic.code, 'name': topic.name} for topic in self.a_module.topics.all()]
+        self.catalogue.save(self.a_module.name, [self.plan.pk], [*topics, {'code': 'E03', 'name': 'New'}], self.a_module.pk)
+        self.assertTrue(ProjectService(self.admin).update({'id': project.pk,
+            'module_ids': [self.b_module.pk, self.a_module.pk]})['success'])
+        self.assertEqual(self.snapshot(project), original)
+
+    def test_replacing_topics_rolls_back_when_new_link_cannot_be_saved(self):
+        project = self.create()
+        original = self.snapshot(project)
+        with patch.object(ProjectTopic, 'save', side_effect=RuntimeError('Storage failed')):
+            self.assertFalse(ProjectService(self.admin).update({
+                'id': project.pk, 'module_ids': [self.b_module.pk]})['success'])
+        self.assertEqual(self.snapshot(project), original)
+        project.refresh_from_db()
+        self.assertEqual(project.working_days, 3)
 
     def test_graphql_reads_current_catalogue_labels_for_existing_training(self):
         project = self.create()
