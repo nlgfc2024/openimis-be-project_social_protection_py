@@ -125,7 +125,14 @@ class ProjectFilter(django_filters.FilterSet):
 class ProjectGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
     code = graphene.String()
+    # Keep work-project deployments compatible with clients that share the
+    # Training-capable project projection. This branch has no persisted
+    # project_type column, so every project is a work project.
+    project_type = graphene.String()
     assigned_beneficiaries_count = graphene.Int()
+
+    def resolve_project_type(self, info):
+        return getattr(self, 'project_type', 'WORK')
 
     def resolve_assigned_beneficiaries_count(self, info):
         annotated_count = getattr(self, 'assigned_beneficiaries_count', None)
