@@ -244,7 +244,7 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             info.context.user,
             ProjectSocialProtectionConfig.gql_project_search_perms,
         )
-        project = Project.get_queryset(None, info).filter(
+        project = Project.objects.filter(
             pk=project_id, is_deleted=False,
         ).first()
         if project is None:
@@ -266,21 +266,13 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             beneficiary_field, 'project__name',
         )
 
-        # Do not leak a project name outside the caller's project scope. The
-        # candidate still becomes unavailable, as it would at mutation time.
-        visible_project_ids = set(Project.get_queryset(None, info).filter(
-            pk__in=conflicts.values('project_id'),
-        ).values_list('pk', flat=True))
         result = {}
         for enrollment in conflicts:
             beneficiary_id = getattr(enrollment, beneficiary_field)
             if beneficiary_id not in result:
                 result[beneficiary_id] = {
                     'beneficiary_id': beneficiary_id,
-                    'project_name': (
-                        enrollment.project.name
-                        if enrollment.project_id in visible_project_ids else None
-                    ),
+                    'project_name': enrollment.project.name,
                 }
         return list(result.values())
 
