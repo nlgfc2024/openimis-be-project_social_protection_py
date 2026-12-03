@@ -34,12 +34,28 @@ from project_social_protection.gql_queries import (
     ProjectEligibleBeneficiaryFilter,
     ProjectEligibleGroupBeneficiaryFilter,
 )
-from project_social_protection.models import Activity, Project
+from project_social_protection.models import (
+    Activity,
+    Project,
+    BeneficiaryProjectEnrollment,
+    GroupBeneficiaryProjectEnrollment,
+)
 from project_social_protection.export_mixin import ExportableProjectQueryMixin
 from project_social_protection.validation import validate_project_unique_name
 
 
+class ProjectAssignmentConflictGQLType(graphene.ObjectType):
+    beneficiary_id = graphene.UUID(required=True)
+    project_name = graphene.String()
+
+
 class Query(ExportableProjectQueryMixin, graphene.ObjectType):
+    project_assignment_conflicts = graphene.List(
+        ProjectAssignmentConflictGQLType,
+        project_id=graphene.UUID(required=True),
+        beneficiary_ids=graphene.List(graphene.UUID, required=True),
+        group=graphene.Boolean(required=False, default_value=False),
+    )
     activity = OrderedDjangoFilterConnectionField(
         ActivityGQLType,
         orderBy=graphene.List(of_type=graphene.String),
@@ -220,6 +236,53 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             GroupBeneficiaryGQLType._meta.model.objects.filter(is_deleted=False),
             info,
         )
+
+    def resolve_project_assignment_conflicts(
+            self, info, project_id, beneficiary_ids, group=False):
+        """Return conflicts for just the visible page of enrollment candidates."""
+        Query._check_permissions(
+            info.context.user,
+            ProjectSocialProtectionConfig.gql_project_search_perms,
+        )
+        project = Project.get_queryset(None, info).filter(
+            pk=project_id, is_deleted=False,
+        ).first()
+        if project is None:
+            raise PermissionDenied(_("unauthorized"))
+        if project.allows_multiple_enrollments or not beneficiary_ids:
+            return []
+
+        enrollment_model = (
+            GroupBeneficiaryProjectEnrollment if group
+            else BeneficiaryProjectEnrollment
+        )
+        beneficiary_field = 'group_beneficiary_id' if group else 'beneficiary_id'
+        conflicts = enrollment_model.objects.filter(
+            **{f'{beneficiary_field}__in': beneficiary_ids},
+            is_deleted=False,
+            project__benefit_plan_id=project.benefit_plan_id,
+            project__is_deleted=False,
+        ).exclude(project_id=project.id).select_related('project').order_by(
+            beneficiary_field, 'project__name',
+        )
+
+        # Do not leak a project name outside the caller's project scope. The
+        # candidate still becomes unavailable, as it would at mutation time.
+        visible_project_ids = set(Project.get_queryset(None, info).filter(
+            pk__in=conflicts.values('project_id'),
+        ).values_list('pk', flat=True))
+        result = {}
+        for enrollment in conflicts:
+            beneficiary_id = getattr(enrollment, beneficiary_field)
+            if beneficiary_id not in result:
+                result[beneficiary_id] = {
+                    'beneficiary_id': beneficiary_id,
+                    'project_name': (
+                        enrollment.project.name
+                        if enrollment.project_id in visible_project_ids else None
+                    ),
+                }
+        return list(result.values())
 
 
 class Mutation(graphene.ObjectType):
