@@ -1,7 +1,7 @@
 import graphene
 import graphene_django_optimizer as gql_optimizer
 from django.contrib.auth.models import AnonymousUser
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Q
 from django.utils.translation import gettext as _
 
@@ -13,6 +13,7 @@ from location.models import extend_allowed_locations, Location
 from social_protection.gql_queries import (
     BeneficiaryGQLType, GroupBeneficiaryGQLType,
 )
+from social_protection.benefit_plan_access import require_benefit_plan_access
 
 from project_social_protection.apps import ProjectSocialProtectionConfig
 from project_social_protection.gql_mutations import (
@@ -27,6 +28,7 @@ from project_social_protection.gql_mutations import (
 )
 from project_social_protection.gql_queries import (
     ActivityGQLType,
+    ProjectTrainingModuleGQLType,
     ProjectGQLType,
     ProjectHistoryGQLType,
     BeneficiaryProjectEnrollmentGQLType,
@@ -42,6 +44,9 @@ from project_social_protection.models import (
 )
 from project_social_protection.export_mixin import ExportableProjectQueryMixin
 from project_social_protection.validation import validate_project_unique_name
+from project_social_protection.catalogue_mutations import (
+    CreateTrainingModule, UpdateTrainingModule, DeleteTrainingModule,
+)
 
 
 class ProjectAssignmentConflictGQLType(graphene.ObjectType):
@@ -56,6 +61,64 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
         beneficiary_ids=graphene.List(graphene.UUID, required=True),
         group=graphene.Boolean(required=False, default_value=False),
     )
+    training_module = OrderedDjangoFilterConnectionField(
+        ActivityGQLType, orderBy=graphene.List(graphene.String),
+    )
+
+    def resolve_training_module(self, info, **kwargs):
+        from project_social_protection.training_catalogue import require_catalogue_permission
+        require_catalogue_permission(info.context.user, 'search')
+        from project_social_protection.training_catalogue import scoped_training_modules
+        return scoped_training_modules(info.context.user).filter(
+            topics__is_deleted=False).distinct().prefetch_related('benefit_plans', 'topics')
+
+    project_programme_modules = graphene.List(
+        ProjectTrainingModuleGQLType, benefit_plan_id=graphene.UUID(required=True),
+    )
+
+    def resolve_project_programme_modules(self, info, benefit_plan_id):
+        user = info.context.user
+        config = ProjectSocialProtectionConfig
+        if not user.is_authenticated or not any(user.has_perms(perms) for perms in (
+                config.gql_project_search_perms, config.gql_project_create_perms,
+                config.gql_project_update_perms)):
+            raise PermissionDenied(_("unauthorized"))
+        if config.project_type != 'TRAINING':
+            return []
+        from social_protection.models import BenefitPlan
+        from social_protection.benefit_plan_access import require_benefit_plan_access
+        require_benefit_plan_access(user, benefit_plan_id)
+        if not BenefitPlan.objects.filter(pk=benefit_plan_id, is_deleted=False).exists():
+            raise ValidationError(_('Programme does not exist.'))
+        from django.db.models import Count
+        return list(Activity.objects.filter(is_deleted=False, benefit_plans__pk=benefit_plan_id)
+                    .order_by('name', 'pk').annotate(topic_count=Count(
+                        'topics', filter=Q(topics__is_deleted=False)))
+                    .values('id', 'name', 'topic_count'))
+
+    project_deployment_type = graphene.String()
+    project_training_form_config = graphene.JSONString(benefit_plan_id=graphene.UUID())
+
+    def resolve_project_training_form_config(self, info, benefit_plan_id=None):
+        if not info.context.user.is_authenticated:
+            raise PermissionDenied(_("unauthorized"))
+        from project_social_protection.training_form import public_training_form
+        plan = None
+        if benefit_plan_id is not None:
+            from social_protection.models import BenefitPlan
+            plan = BenefitPlan.objects.filter(pk=benefit_plan_id, is_deleted=False).first()
+            if plan is None:
+                raise ValidationError(_('Programme does not exist.'))
+        if plan is not None:
+            from social_protection.benefit_plan_access import require_benefit_plan_access
+            require_benefit_plan_access(info.context.user, plan.pk)
+        return public_training_form(plan)
+
+    def resolve_project_deployment_type(self, info):
+        if not info.context.user.is_authenticated:
+            raise PermissionDenied(_("unauthorized"))
+        return ProjectSocialProtectionConfig.project_type
+
     activity = OrderedDjangoFilterConnectionField(
         ActivityGQLType,
         orderBy=graphene.List(of_type=graphene.String),
@@ -146,7 +209,7 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             filters.append(Q(location__id__in=descendant_ids))
 
         query = ProjectGQLType.with_assigned_beneficiaries_count(
-            Project.objects.filter(*filters)
+            Project.get_queryset(None, info).filter(*filters)
         )
         return gql_optimizer.query(query, info)
 
@@ -154,6 +217,10 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
         perms = ProjectSocialProtectionConfig.gql_project_search_perms
         if not info.context.user.has_perms(perms):
             raise PermissionDenied(_("unauthorized"))
+        # Do not expose whether a project name exists in an inaccessible plan.
+        require_benefit_plan_access(
+            info.context.user, kwargs['benefit_plan_id']
+        )
         errors = validate_project_unique_name(
             kwargs['project_name'], kwargs['benefit_plan_id']
         )
@@ -186,7 +253,7 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             ProjectSocialProtectionConfig.gql_project_search_perms
         )
 
-        query = Project.history.filter(*filters)
+        query = Project.get_history_queryset(None, info).filter(*filters)
 
         sort_alphabetically = kwargs.get("sort_alphabetically", None)
         if sort_alphabetically:
@@ -199,7 +266,7 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             ProjectSocialProtectionConfig.gql_project_search_perms
         )
         return gql_optimizer.query(
-            BeneficiaryProjectEnrollmentGQLType._meta.model.objects.filter(
+            BeneficiaryProjectEnrollmentGQLType._meta.model.get_queryset(None, info).filter(
                 is_deleted=False
             ),
             info,
@@ -211,7 +278,7 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             ProjectSocialProtectionConfig.gql_project_search_perms
         )
         return gql_optimizer.query(
-            GroupBeneficiaryProjectEnrollmentGQLType._meta.model.objects.filter(
+            GroupBeneficiaryProjectEnrollmentGQLType._meta.model.get_queryset(None, info).filter(
                 is_deleted=False
             ),
             info,
@@ -223,7 +290,10 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             ProjectSocialProtectionConfig.gql_project_search_perms
         )
         return gql_optimizer.query(
-            BeneficiaryGQLType._meta.model.objects.filter(is_deleted=False),
+            BeneficiaryGQLType._meta.model.get_queryset(None, info.context.user).filter(
+                is_deleted=False,
+                benefit_plan_id__in=Project.get_queryset(None, info).values("benefit_plan_id"),
+            ),
             info,
         )
 
@@ -233,23 +303,39 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             ProjectSocialProtectionConfig.gql_project_search_perms
         )
         return gql_optimizer.query(
-            GroupBeneficiaryGQLType._meta.model.objects.filter(is_deleted=False),
+            GroupBeneficiaryGQLType._meta.model.get_queryset(None, info.context.user).filter(
+                is_deleted=False,
+                benefit_plan_id__in=Project.get_queryset(None, info).values("benefit_plan_id"),
+            ),
             info,
         )
 
     def resolve_project_assignment_conflicts(
             self, info, project_id, beneficiary_ids, group=False):
-        """Return conflicts for just the visible page of enrollment candidates."""
+        """Return conflicts for visible candidates without leaking project names."""
         Query._check_permissions(
             info.context.user,
             ProjectSocialProtectionConfig.gql_project_search_perms,
         )
-        project = Project.objects.filter(
-            pk=project_id, is_deleted=False,
-        ).first()
+        visible_projects = Project.get_queryset(None, info).filter(is_deleted=False)
+        project = visible_projects.filter(pk=project_id).first()
         if project is None:
             raise PermissionDenied(_("unauthorized"))
-        if project.allows_multiple_enrollments or not beneficiary_ids:
+        if not beneficiary_ids:
+            return []
+
+        candidate_type = GroupBeneficiaryGQLType if group else BeneficiaryGQLType
+        candidate_ids = list(
+            candidate_type._meta.model.get_queryset(
+                None,
+                info.context.user,
+            ).filter(
+                id__in=beneficiary_ids,
+                is_deleted=False,
+                benefit_plan_id=project.benefit_plan_id,
+            ).values_list('id', flat=True)
+        )
+        if not candidate_ids:
             return []
 
         enrollment_model = (
@@ -257,27 +343,42 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             else BeneficiaryProjectEnrollment
         )
         beneficiary_field = 'group_beneficiary_id' if group else 'beneficiary_id'
-        conflicts = enrollment_model.objects.filter(
-            **{f'{beneficiary_field}__in': beneficiary_ids},
+        conflict_enrollments = enrollment_model.objects.filter(
+            **{f'{beneficiary_field}__in': candidate_ids},
             is_deleted=False,
-            project__benefit_plan_id=project.benefit_plan_id,
-            project__is_deleted=False,
-        ).exclude(project_id=project.id).select_related('project').order_by(
-            beneficiary_field, 'project__name',
-        )
+        ).exclude(project_id=project.id)
+        if project.allows_multiple_enrollments:
+            conflict_enrollments = conflict_enrollments.filter(
+                project__allows_multiple_enrollments=False,
+            )
 
+        conflict_rows = conflict_enrollments.order_by(
+            beneficiary_field, 'project_id',
+        ).values_list(beneficiary_field, 'project_id')
+        conflicts = list(conflict_rows)
+        visible_project_names = dict(
+            visible_projects.filter(
+                id__in={project_id for _, project_id in conflicts},
+            ).values_list('id', 'name')
+        )
         result = {}
-        for enrollment in conflicts:
-            beneficiary_id = getattr(enrollment, beneficiary_field)
-            if beneficiary_id not in result:
+        for beneficiary_id, conflicting_project_id in conflicts:
+            project_name = visible_project_names.get(conflicting_project_id)
+            existing_conflict = result.get(beneficiary_id)
+            if existing_conflict is None or (
+                existing_conflict['project_name'] is None and project_name is not None
+            ):
                 result[beneficiary_id] = {
                     'beneficiary_id': beneficiary_id,
-                    'project_name': enrollment.project.name,
+                    'project_name': project_name,
                 }
         return list(result.values())
 
 
 class Mutation(graphene.ObjectType):
+    create_training_module = CreateTrainingModule.Field()
+    update_training_module = UpdateTrainingModule.Field()
+    delete_training_module = DeleteTrainingModule.Field()
     create_project = CreateProjectMutation.Field()
     update_project = UpdateProjectMutation.Field()
     delete_project = DeleteProjectMutation.Field()

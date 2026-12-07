@@ -9,6 +9,8 @@ from core.models import UUIDModel, ObjectMutation, MutationLog
 # (BenefitPlan / Beneficiary / GroupBeneficiary) stay in social_protection and are
 # referenced lazily by string so there is no import cycle.
 from social_protection.models import BeneficiaryStatus
+from social_protection.benefit_plan_access import filter_queryset_by_benefit_plan
+from project_social_protection.scope import allowed_project_location_ids
 
 
 # NOTE ON TABLE NAMES
@@ -21,12 +23,32 @@ from social_protection.models import BeneficiaryStatus
 
 
 class Activity(core_models.HistoryBusinessModel):
-    name = models.CharField(max_length=255, null=False, unique=True)
+    name = models.CharField(max_length=255, null=False, db_index=True)
+    benefit_plans = models.ManyToManyField('social_protection.BenefitPlan', blank=True,
+                                         related_name='training_modules')
 
     class Meta:
+        constraints = [models.UniqueConstraint(fields=["name"], condition=models.Q(is_deleted=False),
+                                               name="uniq_live_activity_name")]
         db_table = "social_protection_activity"
         verbose_name = "Activity"
         verbose_name_plural = "Activities"
+
+
+class ActivityTopic(core_models.HistoryBusinessModel):
+    activity = models.ForeignKey(Activity, models.DO_NOTHING, related_name='topics')
+    code = models.CharField(max_length=64)
+    name = models.CharField(max_length=255)
+    sequence = models.PositiveIntegerField()
+
+    class Meta:
+        ordering = ['sequence', 'id']
+        constraints = [
+            models.UniqueConstraint(fields=['code'], condition=models.Q(is_deleted=False),
+                                    name='uniq_live_activity_topic_code'),
+            models.UniqueConstraint(fields=['activity', 'sequence'], condition=models.Q(is_deleted=False),
+                                    name='uniq_live_activity_topic_sequence'),
+        ]
 
 
 class ProjectStatus(models.TextChoices):
@@ -36,7 +58,15 @@ class ProjectStatus(models.TextChoices):
     COMPLETED = "COMPLETED", _("COMPLETED")
 
 
+class ProjectType(models.TextChoices):
+    WORK = "WORK", _("WORK")
+    TRAINING = "TRAINING", _("TRAINING")
+
+
 class Project(core_models.HistoryBusinessModel):
+    project_type = models.CharField(max_length=8, choices=ProjectType.choices, default=ProjectType.WORK)
+    session_start_date = models.DateField(null=True, blank=True)
+    session_end_date = models.DateField(null=True, blank=True)
     benefit_plan = models.ForeignKey('social_protection.BenefitPlan', models.DO_NOTHING, null=False)
     name = models.CharField(max_length=255, null=False)
     code = models.CharField(max_length=32, null=True, blank=True)
@@ -46,9 +76,9 @@ class Project(core_models.HistoryBusinessModel):
         default=ProjectStatus.PREPARATION,
         null=False
     )
-    activity = models.ForeignKey(Activity, models.DO_NOTHING, null=False)
+    activity = models.ForeignKey(Activity, models.DO_NOTHING, null=True, blank=True)
     location = models.ForeignKey('location.Location', models.DO_NOTHING, null=False)
-    target_beneficiaries = models.SmallIntegerField(null=False)
+    target_beneficiaries = models.IntegerField(null=True, blank=True)
     working_days = models.SmallIntegerField(null=False)
     allows_multiple_enrollments = models.BooleanField(default=False)
 
@@ -73,6 +103,42 @@ class Project(core_models.HistoryBusinessModel):
         related_name='supervisor_projects',
     )
 
+    @classmethod
+    def get_queryset(cls, queryset, user):
+        # Graphene's Relay node loader supplies the model manager, while list
+        # resolvers and service callers normally supply a QuerySet.  Normalize
+        # both forms before applying helpers that operate on QuerySet.query.
+        queryset = queryset.all() if queryset is not None else cls.objects.all()
+        # Benefit Plan assignment scope is independent of geographic row
+        # security.  In particular it must remain active when ROW_SECURITY is
+        # disabled, while the shared helper remains a no-op when its own feature
+        # flag is disabled.
+        # GraphQL callers pass ResolveInfo so district scope can cache on the
+        # request; the shared Benefit Plan service expects the authenticated
+        # user itself.
+        benefit_plan_user = getattr(getattr(user, "context", None), "user", user)
+        queryset = filter_queryset_by_benefit_plan(queryset, benefit_plan_user)
+        location_ids = allowed_project_location_ids(user)
+        if location_ids is None:
+            return queryset
+        if not location_ids:
+            return queryset.none()
+        return queryset.filter(location_id__in=location_ids)
+
+    @classmethod
+    def scope_related_queryset(cls, queryset, user, project_field="project_id"):
+        # Always derive related visibility from Project.get_queryset.  Returning
+        # early merely because district scope is unrestricted would bypass the
+        # independent Benefit Plan assignment scope.
+        projects = cls.get_queryset(None, user)
+        return queryset.filter(**{f"{project_field}__in": projects.values("pk")})
+
+    @classmethod
+    def get_history_queryset(cls, queryset, user):
+        queryset = queryset if queryset is not None else cls.history.all()
+        # History belongs to the current project, including a soft-deleted one.
+        return cls.scope_related_queryset(queryset, user, project_field="id")
+
     class Meta:
         db_table = "social_protection_project"
         constraints = [
@@ -90,6 +156,21 @@ class Project(core_models.HistoryBusinessModel):
                 fields=['code'],
                 name='uniq_project_code',
             ),
+        ]
+
+
+class ProjectTopic(core_models.HistoryBusinessModel):
+    project = models.ForeignKey(Project, models.DO_NOTHING, related_name='training_topics')
+    topic = models.ForeignKey(ActivityTopic, models.DO_NOTHING, related_name='training_snapshots')
+    sequence = models.PositiveIntegerField()
+
+    class Meta:
+        ordering = ['sequence', 'id']
+        constraints = [
+            models.UniqueConstraint(fields=['project', 'sequence'], condition=models.Q(is_deleted=False),
+                                    name='uniq_live_project_topic_sequence'),
+            models.UniqueConstraint(fields=['project', 'topic'], condition=models.Q(is_deleted=False),
+                                    name='uniq_live_project_topic'),
         ]
 
 
@@ -114,6 +195,11 @@ class BeneficiaryProjectEnrollment(core_models.HistoryBusinessModel):
         related_name='beneficiary_enrollments',
         null=False,
     )
+
+    @classmethod
+    def get_queryset(cls, queryset, user):
+        queryset = queryset if queryset is not None else cls.objects.all()
+        return Project.scope_related_queryset(queryset, user)
 
     class Meta:
         db_table = "social_protection_beneficiaryprojectenrollment"
@@ -145,6 +231,11 @@ class GroupBeneficiaryProjectEnrollment(core_models.HistoryBusinessModel):
         related_name='group_beneficiary_enrollments',
         null=False,
     )
+
+    @classmethod
+    def get_queryset(cls, queryset, user):
+        queryset = queryset if queryset is not None else cls.objects.all()
+        return Project.scope_related_queryset(queryset, user)
 
     class Meta:
         db_table = "social_protection_groupbeneficiaryprojectenrollment"
@@ -178,6 +269,11 @@ class AbstractProjectTimeEntry(core_models.HistoryBusinessModel):
     class Meta:
         abstract = True
 
+    @classmethod
+    def get_queryset(cls, queryset, user):
+        queryset = queryset if queryset is not None else cls.objects.all()
+        return Project.scope_related_queryset(queryset, user, "enrollment__project_id")
+
     def _get_enrollment_instance(self):
         """
         Subclasses must override this to return the enrollment object.
@@ -187,6 +283,12 @@ class AbstractProjectTimeEntry(core_models.HistoryBusinessModel):
     def clean(self):
         enrollment = self._get_enrollment_instance()
         project = enrollment.project
+
+        if project.project_type == ProjectType.TRAINING and project.status != ProjectStatus.IN_PROGRESS:
+            raise ValidationError(_('Training attendance can only be recorded while IN_PROGRESS.'))
+
+        if project.project_type == ProjectType.TRAINING and self.percent_complete not in (0, 100):
+            raise ValidationError(_("Training topic attendance must be 0 or 100."))
 
         if not 1 <= self.day_number <= project.working_days:
             raise ValidationError(

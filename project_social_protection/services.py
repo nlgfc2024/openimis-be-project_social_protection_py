@@ -1,26 +1,38 @@
 import logging
 import uuid
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils.translation import gettext as _
 
 from core.services import BaseService
+from core.services.utils import output_exception
 from core.signals import register_service_signal
+from location.models import Location
 from social_protection.models import (
     Beneficiary,
     GroupBeneficiary,
     BeneficiaryStatus,
+    BenefitPlan,
 )
 from project_social_protection.models import (
     Project,
+    ProjectStatus,
     BeneficiaryProjectTimeEntry,
     GroupBeneficiaryProjectTimeEntry,
     BeneficiaryProjectEnrollment,
     GroupBeneficiaryProjectEnrollment,
 )
 from project_social_protection.validation import ProjectValidation
+from project_social_protection.apps import ProjectSocialProtectionConfig
+from project_social_protection.training_topics import prepare_training_topics, save_training_topics
+from project_social_protection.training_disqualification import disqualify_participants, is_disqualifying_training
+from project_social_protection.training_form import apply_training_creation_defaults
+from project_social_protection.creation import generate_project_code, _resolve_malawi_fields
+from project_social_protection.mutation_scope import (
+    authorized_project, require_authenticated, validate_destination,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,23 +44,114 @@ class ProjectService(BaseService):
         super().__init__(user, validation_class)
 
     @register_service_signal("project_service.create")
+    @transaction.atomic
     def create(self, obj_data):
-        return super().create(obj_data)
+        obj_data = {**obj_data, 'project_type': ProjectSocialProtectionConfig.project_type}
+        if obj_data['project_type'] == 'TRAINING':
+            if not obj_data.get('benefit_plan') and obj_data.get('benefit_plan_id'):
+                obj_data['benefit_plan'] = BenefitPlan.objects.get(pk=obj_data.pop('benefit_plan_id'))
+            apply_training_creation_defaults(obj_data)
+            if not obj_data.get('location') and obj_data.get('location_id'):
+                location_id = obj_data.pop('location_id')
+                try:
+                    location_uuid = uuid.UUID(str(location_id))
+                except (ValueError, TypeError, AttributeError):
+                    obj_data['location'] = Location.objects.get(pk=location_id)
+                else:
+                    obj_data['location'] = Location.objects.get(uuid=location_uuid)
+            _resolve_malawi_fields(obj_data)
+        validate_destination(self.user, obj_data)
+        if obj_data['project_type'] == 'TRAINING' and ProjectSocialProtectionConfig.project_code_enabled:
+            for _attempt in range(5):
+                try:
+                    code = generate_project_code(obj_data['location'], allow_district=True)
+                except ValidationError as error:
+                    return output_exception(model_name='Project', method='create', exception=error)
+                if code is None:
+                    return {'success': False, 'message': _('Project code sequence limit reached for this location.'), 'data': ''}
+                # The save derives working_days; each retry must start from the
+                # same prepared inputs without applying defaults a second time.
+                result = self._save_project({**obj_data, 'code': code})
+                if result['success'] or 'uniq_project_code' not in str(result.get('detail', '')):
+                    return result
+            return {'success': False, 'message': _('Failed to generate a unique project code. Please retry.'), 'data': ''}
+        return self._save_project(obj_data)
 
     @register_service_signal("project_service.update")
+    @transaction.atomic
     def update(self, obj_data):
-        return super().update(obj_data)
+        obj_data = dict(obj_data)
+        obj_data.pop('project_type', None)
+        project = authorized_project(self.user, obj_data['id'])
+        validate_destination(self.user, obj_data, project)
+
+        destination_plan = obj_data.get('benefit_plan')
+        destination_plan_id = getattr(
+            destination_plan,
+            'pk',
+            obj_data.get('benefit_plan_id'),
+        )
+        is_plan_transfer = (
+            destination_plan_id is not None
+            and str(destination_plan_id) != str(project.benefit_plan_id)
+        )
+        if is_plan_transfer and (
+            BeneficiaryProjectEnrollment.objects.filter(
+                project=project,
+                is_deleted=False,
+            ).exists()
+            or GroupBeneficiaryProjectEnrollment.objects.filter(
+                project=project,
+                is_deleted=False,
+            ).exists()
+        ):
+            raise ValidationError(_(
+                "A Project with individual or group enrolments cannot be moved "
+                "to another Benefit Plan."
+            ))
+
+        status = obj_data.get('status', project.status)
+        completing = disqualifying = False
+        # The programme's percentage is read only when the status changes, so an
+        # invalid one never blocks other edits.
+        if project.project_type == 'TRAINING' and status != project.status:
+            disqualifying = is_disqualifying_training(project)
+            if disqualifying and project.status == ProjectStatus.COMPLETED and status != ProjectStatus.COMPLETED:
+                raise ValidationError(_(
+                    "A completed training of a programme that disqualifies participants cannot be reopened."
+                ))
+            completing = disqualifying and project.status != ProjectStatus.COMPLETED \
+                and status == ProjectStatus.COMPLETED
+        return self._save_project(obj_data, project, disqualify=completing)
+
+    def _save_project(self, data, project=None, disqualify=False):
+        operation = 'update' if project else 'create'
+        try:
+            with transaction.atomic():
+                topics = prepare_training_topics(data, project)
+                result = getattr(super(), operation)(data)
+                if result['success']:
+                    saved = Project.objects.get(pk=result['data']['id'])
+                    save_training_topics(saved, topics, self.user)
+                    if disqualify:
+                        # In the completion's transaction: either both happen or neither.
+                        result['data']['suspended_participants'] = disqualify_participants(saved, self.user)
+                return result
+        except Exception as error:
+            return output_exception(model_name='Project', method=operation, exception=error)
 
     @register_service_signal("project_service.delete")
+    @transaction.atomic
     def delete(self, obj_data):
+        authorized_project(self.user, obj_data['id'])
         return super().delete(obj_data)
 
     @register_service_signal('project_service.undo_delete')
+    @transaction.atomic
     def undo_delete(self, obj_data):
+        obj_ = authorized_project(self.user, obj_data['id'], deleted=True)
+        validate_destination(self.user, {}, obj_)
         self.validation_class.validate_undo_delete(obj_data)
-        obj_ = self.OBJECT_TYPE.objects.filter(
-            id=obj_data['id']
-        ).first()
         obj_.is_deleted = False
         obj_.save(user=self.user)
         return {
@@ -56,6 +159,19 @@ class ProjectService(BaseService):
             "message": "Ok",
             "detail": "Undo Delete",
         }
+
+    @transaction.atomic
+    def change_deleted(self, ids, restore=False):
+        # Preflight the entire batch before the first write. Lock in stable order.
+        ids = sorted(set(ids), key=str)
+        for project_id in ids:
+            authorized_project(self.user, project_id, deleted=restore)
+        for project_id in ids:
+            result = (self.undo_delete if restore else self.delete)({'id': project_id})
+            if not result['success']:
+                # BaseService reports validation/save failures rather than raising.
+                transaction.set_rollback(True)
+                return result
 
 
 class ProjectEnrollmentService:
@@ -140,9 +256,7 @@ class ProjectEnrollmentService:
 
         # Lock the project row for the duration so concurrent enrolls of the same
         # project serialize (avoids the read-then-write race on the exclusive-enroll check).
-        project = Project.objects.select_for_update().filter(id=project_id).first()
-        if project is None:
-            raise ValueError(_("Project %(id)s does not exist.") % {'id': project_id})
+        project = authorized_project(self.user, project_id)
         enrollment_model = self.config['enrollment_model']
         fk_field = self.config['fk_field']
 
@@ -158,6 +272,13 @@ class ProjectEnrollmentService:
 
         to_enroll = beneficiary_ids - currently_enrolled
         to_unenroll = currently_enrolled - beneficiary_ids
+
+        changed_ids = to_enroll | to_unenroll
+        visible_ids = set(self.config['beneficiary_model'].get_queryset(None, self.user).filter(
+            pk__in=changed_ids,
+        ).values_list('pk', flat=True))
+        if changed_ids - visible_ids:
+            raise PermissionDenied(_("unauthorized"))
 
         # clean() is skipped under bulk_save; enforce ACTIVE + same-program here.
         self._validate_enrollable(project, to_enroll)
@@ -182,7 +303,8 @@ class ProjectEnrollmentService:
         # If a project is already over target, allow mutations that reduce
         # assigned beneficiaries so users can recover back under the cap.
         if (
-            total_assigned_after_change > project.target_beneficiaries
+            project.target_beneficiaries is not None
+            and total_assigned_after_change > project.target_beneficiaries
             and total_assigned_after_change > total_assigned_before_change
         ):
             msg = _(
@@ -204,6 +326,11 @@ class ProjectEnrollmentService:
                 'project', *self.config['select_related']
             ).order_by('project__name')
             if already_enrolled_elsewhere:
+                visible_projects = set(Project.get_queryset(None, self.user).filter(
+                    pk__in=already_enrolled_elsewhere.values('project_id'),
+                ).values_list('pk', flat=True))
+                if any(row.project_id not in visible_projects for row in already_enrolled_elsewhere):
+                    raise ValueError(_("Cannot assign beneficiaries: an existing project assignment conflicts."))
                 msg = _(
                     "Cannot assign %(label)s because they are already attached "
                     "to another project in this phase: %(conflicts)s."
@@ -240,7 +367,11 @@ class ProjectEnrollmentService:
     )
     @transaction.atomic
     def bulk_update_time_entries(self, obj_data):
-        time_entries_data = obj_data.get('time_entries', [])
+        require_authenticated(self.user)
+        time_entries_data = [dict(entry) for entry in obj_data.get('time_entries', [])]
+        fields = {'id', 'enrollment_id', 'day_number', 'percent_complete', 'clear'}
+        if any(set(entry) - fields for entry in time_entries_data):
+            raise ValidationError(_("Invalid time-entry fields."))
 
         if not time_entries_data:
             return
@@ -249,18 +380,39 @@ class ProjectEnrollmentService:
         time_entry_model = self.config['time_entry_model']
 
         enrollment_ids = {str(e['enrollment_id']) for e in time_entries_data}
-        enrollments = enrollment_model.objects.filter(
-            id__in=enrollment_ids,
-            is_deleted=False
+        project_ids = set(enrollment_model.objects.filter(
+            pk__in=enrollment_ids, is_deleted=False,
+        ).values_list('project_id', flat=True))
+        locked_projects = set(Project.get_queryset(Project.objects.select_for_update(), self.user).filter(
+            pk__in=project_ids, is_deleted=False,
+        ).order_by('pk').values_list('pk', flat=True))
+        if project_ids - locked_projects:
+            raise PermissionDenied(_("unauthorized"))
+        enrollments = enrollment_model.objects.select_for_update().filter(
+            id__in=enrollment_ids, is_deleted=False, project_id__in=locked_projects,
         ).select_related('project')
 
         enrollment_map = {str(e.id): e for e in enrollments}
         valid_enrollment_ids = set(enrollment_map.keys())
 
-        if invalid_ids := enrollment_ids - valid_enrollment_ids:
-            raise ValueError(
-                _('Invalid enrollment IDs: %(ids)s') % {'ids': invalid_ids}
-            )
+        if enrollment_ids - valid_enrollment_ids:
+            raise PermissionDenied(_("unauthorized"))
+
+        if any(enrollment.project.project_type == 'TRAINING' and enrollment.project.status != 'IN_PROGRESS'
+               for enrollment in enrollment_map.values()):
+            raise ValidationError(_('Training attendance can only be recorded while IN_PROGRESS.'))
+
+        supplied_ids = {entry['id'] for entry in time_entries_data if entry.get('id')}
+        existing_entries = {
+            str(row.pk): row for row in time_entry_model.objects.select_for_update().filter(pk__in=supplied_ids)
+        }
+        for entry in time_entries_data:
+            if entry.get('id'):
+                stored = existing_entries.get(str(entry['id']))
+                if (stored is None or str(stored.enrollment_id) != str(entry['enrollment_id'])
+                        or stored.day_number != entry['day_number']):
+                    raise PermissionDenied(_("unauthorized"))
+                entry['id'] = stored.pk
 
         # Reject duplicate (enrollment, day) pairs within the batch — they would
         # otherwise fight over the same unique row.
@@ -293,6 +445,8 @@ class ProjectEnrollmentService:
                 raise ValidationError(
                     _('Percent complete is required unless clearing an attendance entry.')
                 )
+            if project.project_type == 'TRAINING' and percent not in (0, 100):
+                raise ValidationError(_('Training topic attendance must be 0 or 100.'))
             if not 0 <= percent <= 100:
                 raise ValidationError(
                     _('Percent complete must be between 0 and 100.')
