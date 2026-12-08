@@ -123,6 +123,16 @@ def normalize_training_form(raw=None, maximum_target=200, program=None):
     return effective
 
 
+def unknown_programme_codes(raw):
+    """Programme keys of a validated training_form that match no live benefit plan code, sorted."""
+    programs = raw.get('programs') if isinstance(raw, dict) else None
+    if not programs:
+        return []
+    from social_protection.models import BenefitPlan
+    known = set(BenefitPlan.objects.filter(is_deleted=False, code__in=list(programs)).values_list('code', flat=True))
+    return sorted(set(programs) - known)
+
+
 def get_training_form(benefit_plan=None):
     from project_social_protection.apps import ProjectSocialProtectionConfig
     program = str(benefit_plan.code) if benefit_plan is not None and benefit_plan.code is not None else None
