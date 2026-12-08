@@ -232,6 +232,9 @@ remain in effect; anonymous callers cannot use those bypasses to mutate data.
 Programme-specific Training fields use `training_form.programs.<RMEP_PROGRAM_CODE>.fields` for
 RMEP and `training_form.programs.<UPG_PROGRAM_CODE>.fields` for UPG. Keys match the selected
 BenefitPlan's `code` value. Replace `<UPG_PROGRAM_CODE>` with the actual UPG code.
+Saving the configuration is rejected, naming the key, when a programme key matches no
+benefit plan code (deleted plans excluded), so create the benefit plans first. At startup
+the same mismatch is only logged as a warning, and that programme keeps the shared rules.
 Each programme overrides shared `training_form.fields` property by property;
 unmatched programmes retain shared rules. Set `visible: false` to remove an
 optional field. Visibility, required, readOnly and default are all supported.
@@ -259,7 +262,7 @@ programme labels, form configuration and mutations respect programme assignments
 editing/deleting a shared module requires access to every linked programme.
 Deleted module names may be reused after migration 0013; live Activity names
 remain unique. This also allows reuse of deleted WORK Activity names.
-The configuration example uses placeholder programme codes.
+The configuration example uses placeholder programme codes; saving it unchanged is rejected.
 
 Migrations 0009/0011/0012 are retained because they have already been applied
 locally. Migration 0013 changes only name uniqueness, without deleting records.
