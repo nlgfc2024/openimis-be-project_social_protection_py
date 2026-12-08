@@ -36,7 +36,12 @@ from project_social_protection.gql_queries import (
     ProjectEligibleBeneficiaryFilter,
     ProjectEligibleGroupBeneficiaryFilter,
 )
-from project_social_protection.models import Activity, Project
+from project_social_protection.models import (
+    Activity,
+    Project,
+    BeneficiaryProjectEnrollment,
+    GroupBeneficiaryProjectEnrollment,
+)
 from project_social_protection.export_mixin import ExportableProjectQueryMixin
 from project_social_protection.validation import validate_project_unique_name
 from project_social_protection.catalogue_mutations import (
@@ -44,7 +49,18 @@ from project_social_protection.catalogue_mutations import (
 )
 
 
+class ProjectAssignmentConflictGQLType(graphene.ObjectType):
+    beneficiary_id = graphene.UUID(required=True)
+    project_name = graphene.String()
+
+
 class Query(ExportableProjectQueryMixin, graphene.ObjectType):
+    project_assignment_conflicts = graphene.List(
+        ProjectAssignmentConflictGQLType,
+        project_id=graphene.UUID(required=True),
+        beneficiary_ids=graphene.List(graphene.UUID, required=True),
+        group=graphene.Boolean(required=False, default_value=False),
+    )
     training_module = OrderedDjangoFilterConnectionField(
         ActivityGQLType, orderBy=graphene.List(graphene.String),
     )
@@ -293,6 +309,70 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             ),
             info,
         )
+
+    def resolve_project_assignment_conflicts(
+            self, info, project_id, beneficiary_ids, group=False):
+        """Return conflicts for visible candidates without leaking project names."""
+        Query._check_permissions(
+            info.context.user,
+            ProjectSocialProtectionConfig.gql_project_search_perms,
+        )
+        visible_projects = Project.get_queryset(None, info).filter(is_deleted=False)
+        project = visible_projects.filter(pk=project_id).first()
+        if project is None:
+            raise PermissionDenied(_("unauthorized"))
+        if not beneficiary_ids:
+            return []
+
+        candidate_type = GroupBeneficiaryGQLType if group else BeneficiaryGQLType
+        candidate_ids = list(
+            candidate_type._meta.model.get_queryset(
+                None,
+                info.context.user,
+            ).filter(
+                id__in=beneficiary_ids,
+                is_deleted=False,
+                benefit_plan_id=project.benefit_plan_id,
+            ).values_list('id', flat=True)
+        )
+        if not candidate_ids:
+            return []
+
+        enrollment_model = (
+            GroupBeneficiaryProjectEnrollment if group
+            else BeneficiaryProjectEnrollment
+        )
+        beneficiary_field = 'group_beneficiary_id' if group else 'beneficiary_id'
+        conflict_enrollments = enrollment_model.objects.filter(
+            **{f'{beneficiary_field}__in': candidate_ids},
+            is_deleted=False,
+        ).exclude(project_id=project.id)
+        if project.allows_multiple_enrollments:
+            conflict_enrollments = conflict_enrollments.filter(
+                project__allows_multiple_enrollments=False,
+            )
+
+        conflict_rows = conflict_enrollments.order_by(
+            beneficiary_field, 'project_id',
+        ).values_list(beneficiary_field, 'project_id')
+        conflicts = list(conflict_rows)
+        visible_project_names = dict(
+            visible_projects.filter(
+                id__in={project_id for _, project_id in conflicts},
+            ).values_list('id', 'name')
+        )
+        result = {}
+        for beneficiary_id, conflicting_project_id in conflicts:
+            project_name = visible_project_names.get(conflicting_project_id)
+            existing_conflict = result.get(beneficiary_id)
+            if existing_conflict is None or (
+                existing_conflict['project_name'] is None and project_name is not None
+            ):
+                result[beneficiary_id] = {
+                    'beneficiary_id': beneficiary_id,
+                    'project_name': project_name,
+                }
+        return list(result.values())
 
 
 class Mutation(graphene.ObjectType):
