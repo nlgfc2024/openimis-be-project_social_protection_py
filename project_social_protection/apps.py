@@ -3,6 +3,7 @@ import json
 
 from django.apps import AppConfig
 from django.core.exceptions import ValidationError
+from django.db import DatabaseError
 
 from core.module_config_registry import register_reloader, register_validator
 from project_social_protection.training_form_config import normalize_training_form, unknown_programme_codes
@@ -63,8 +64,20 @@ class ProjectSocialProtectionConfig(AppConfig):
 
         cfg = ModuleConfiguration.get_or_default(self.name, DEFAULT_CONFIG)
         self.__load_config(cfg)
+        self._warn_unknown_programme_codes(cfg)
         register_reloader(self.name, self._reload_module_config)
         register_validator(self.name, self.validate_configuration)
+
+    @staticmethod
+    def _warn_unknown_programme_codes(cfg):
+        # Startup must not fail: benefit plans may not exist yet (fresh database, migrate, tests).
+        try:
+            unknown = unknown_programme_codes(cfg.get('training_form'))
+        except DatabaseError:
+            return
+        if unknown:
+            logger.warning('training_form.programs has no benefit plan with the code %s; '
+                           'those programme overrides are ignored.', ', '.join(f'"{code}"' for code in unknown))
 
     @staticmethod
     def validate_configuration(instance):

@@ -6,6 +6,7 @@ from unittest.mock import patch
 import graphene
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import ValidationError
+from django.db import DatabaseError
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
 from core.test_helpers import create_test_interactive_user
@@ -135,6 +136,22 @@ class TrainingFormProgrammeCodeTest(TestCase):
         for codes, named in ((['TF-LIVE', 'TF-TYPO'], '"TF-TYPO"'), (['TF-GONE'], '"TF-GONE"')):
             with self.subTest(codes=codes), self.assertRaisesMessage(ValidationError, named):
                 self.validate(*codes)
+
+    def test_startup_warns_about_unknown_codes_without_failing(self):
+        config = {'training_form': {'programs': {
+            code: {'fields': {}} for code in ('TF-LIVE', 'TF-TYPO', 'TF-GONE')}}}
+        with self.assertLogs('project_social_protection.apps', 'WARNING') as logs:
+            ProjectSocialProtectionConfig._warn_unknown_programme_codes(config)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('"TF-GONE", "TF-TYPO"', logs.output[0])
+        with self.assertNoLogs('project_social_protection.apps', 'WARNING'):
+            ProjectSocialProtectionConfig._warn_unknown_programme_codes({'training_form': {'programs': {
+                'TF-LIVE': {'fields': {}}}}})
+
+    def test_startup_skips_the_check_when_benefit_plans_cannot_be_read(self):
+        with patch('project_social_protection.apps.unknown_programme_codes', side_effect=DatabaseError), \
+                self.assertNoLogs('project_social_protection.apps', 'WARNING'):
+            ProjectSocialProtectionConfig._warn_unknown_programme_codes({'training_form': {}})
 
     def test_documented_example_is_rejected_until_its_placeholders_are_replaced(self):
         example = Path(__file__).resolve().parents[2] / 'training-form-config.example.json'
