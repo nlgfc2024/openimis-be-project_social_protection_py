@@ -42,8 +42,7 @@ TA (`location`) is required only when its configured `required` value is true.
 When TA is optional and omitted, the selected District is saved as the Training's
 geographic scope. Keep District available or supply its default UUID. District-only
 Training codes use zeroes in the TA segment; geographic access checks still apply.
-Programme comes from the route, status starts in PREPARATION and topic count is
-derived, so those three stay read-only. Training creation always uses all programme
+Programme comes from the route, creation displays PREPARATION, and the topic count is derived. Training creation always uses all programme
 modules; module defaults and module-list inputs are not accepted. The generated
 code is not a creation input.
 
@@ -95,8 +94,9 @@ remain unchanged. A missing percentage reports the required-value error first.
 
 ## Training completion and disqualification
 
-A Training starts in PREPARATION and its status then progresses like any project;
-attendance is recorded only while it is IN_PROGRESS.
+A new Training form displays PREPARATION. Saving it sets INITIATED and allows
+beneficiary assignment. Saving the first attendance entry moves it to IN_PROGRESS.
+An editor completes the Training manually.
 
 A programme that sets `BenefitPlan.json_ext.training_disqualification_percentage`
 (UMEP: 90) runs non-continuous trainings. When one of its Trainings is set to
