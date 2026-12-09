@@ -28,6 +28,7 @@ DEFAULT_MINIMUM_ATTENDANCE_PERCENTAGE = Decimal('80')
 
 class Activity(core_models.HistoryBusinessModel):
     name = models.CharField(max_length=255, null=False, db_index=True)
+    abbreviation = models.CharField(max_length=16, blank=True, default='', db_index=True)
     benefit_plans = models.ManyToManyField('social_protection.BenefitPlan', blank=True,
                                          related_name='training_modules')
     # Training modules only: the attendance a participant needs in this module, as a
