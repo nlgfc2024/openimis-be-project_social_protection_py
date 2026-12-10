@@ -1,3 +1,4 @@
+from decimal import Decimal
 from unittest.mock import patch
 
 import graphene
@@ -185,6 +186,8 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         result = training_module_completion(enrollment)
         self.assertEqual([(row['ticked_topics'], row['total_topics'], row['percentage']) for row in result],
                          [(1, 2, 50), (1, 1, 100)])
+        self.assertEqual([row['module']['minimum_attendance_percentage'] for row in result],
+                         [Decimal('80'), Decimal('80')])
         self.assertEqual(training_module_completion(self.enrolments[0]), [])
 
     def test_completion_for_many_enrollments_takes_two_queries(self):
