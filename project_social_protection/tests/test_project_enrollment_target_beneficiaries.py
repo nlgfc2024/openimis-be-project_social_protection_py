@@ -1,5 +1,8 @@
 import uuid as uuid_lib
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from django.core.exceptions import PermissionDenied
 from django.test import TestCase
 
 from core.test_helpers import LogInHelper
@@ -16,7 +19,9 @@ from project_social_protection.models import (
     BeneficiaryProjectEnrollment,
     BeneficiaryProjectTimeEntry,
     GroupBeneficiaryProjectEnrollment,
+    Project,
 )
+from project_social_protection.schema import Query
 from project_social_protection.services import ProjectEnrollmentService
 from project_social_protection.tests.test_helpers import create_project
 
@@ -68,16 +73,20 @@ class ProjectEnrollmentTargetBeneficiariesTest(TestCase):
         service.enroll_project({'ids': [beneficiary_id], 'project_id': str(other.pk)})
 
         self.assertEqual(
-            [str(pk) for pk in service.blocked_work_beneficiaries(current, self.beneficiary_uuids)],
+            [
+                str(pk) for pk in service.blocked_work_assignments(
+                    current, self.beneficiary_uuids,
+                ).values_list('beneficiary_id', flat=True)
+            ],
             [str(beneficiary_id)],
         )
-        self.assertFalse(service.blocked_work_beneficiaries(other, self.beneficiary_uuids))
+        self.assertFalse(service.blocked_work_assignments(other, self.beneficiary_uuids))
         with self.assertRaisesRegex(ValueError, 'already attached to another project'):
             service.enroll_project({'ids': [beneficiary_id], 'project_id': str(current.pk)})
 
         other.project_type = 'TRAINING'
         type(other).objects.filter(pk=other.pk).update(project_type=other.project_type)
-        self.assertFalse(service.blocked_work_beneficiaries(current, self.beneficiary_uuids))
+        self.assertFalse(service.blocked_work_assignments(current, self.beneficiary_uuids))
         service.enroll_project({'ids': [beneficiary_id], 'project_id': str(current.pk)})
 
     def test_enroll_exactly_at_target_succeeds(self):
@@ -197,6 +206,68 @@ class ProjectEnrollmentTargetBeneficiariesTest(TestCase):
         self.assertIn('already attached to another project in this phase', message)
         self.assertIn('Ind0', message)
         self.assertIn(assigned_project.name, message)
+
+    def test_assignment_conflict_query_only_returns_visible_project_names(self):
+        assigned_project = self._make_project(
+            target_beneficiaries=2,
+            allows_multiple_enrollments=False,
+        )
+        target_project = self._make_project(
+            target_beneficiaries=2,
+            allows_multiple_enrollments=True,
+        )
+        ProjectEnrollmentService(
+            self.user, ProjectEnrollmentService.INDIVIDUAL
+        ).enroll_project({
+            'ids': [self.beneficiary_uuids[0]],
+            'project_id': str(assigned_project.id),
+        })
+        info = SimpleNamespace(context=SimpleNamespace(user=self.user))
+
+        with patch("project_social_protection.schema.Query._check_permissions"), \
+                patch.object(
+                    Project,
+                    "get_queryset",
+                    return_value=Project.objects.filter(pk=target_project.pk),
+                ):
+            conflicts = Query().resolve_project_assignment_conflicts(
+                info,
+                target_project.pk,
+                [self.beneficiary_uuids[0]],
+            )
+
+        self.assertEqual(len(conflicts), 1)
+        self.assertIsNone(conflicts[0]["project_name"])
+
+        visible_projects = Project.objects.filter(
+            pk__in=[target_project.pk, assigned_project.pk],
+        )
+        with patch("project_social_protection.schema.Query._check_permissions"), \
+                patch.object(
+                    Project,
+                    "get_queryset",
+                    return_value=visible_projects,
+                ):
+            conflicts = Query().resolve_project_assignment_conflicts(
+                info,
+                target_project.pk,
+                [self.beneficiary_uuids[0]],
+            )
+
+        self.assertEqual(conflicts[0]["project_name"], assigned_project.name)
+
+    def test_assignment_conflict_query_rejects_invisible_target_project(self):
+        target_project = self._make_project(target_beneficiaries=2)
+        info = SimpleNamespace(context=SimpleNamespace(user=self.user))
+
+        with patch("project_social_protection.schema.Query._check_permissions"), \
+                patch.object(Project, "get_queryset", return_value=Project.objects.none()):
+            with self.assertRaises(PermissionDenied):
+                Query().resolve_project_assignment_conflicts(
+                    info,
+                    target_project.pk,
+                    [self.beneficiary_uuids[0]],
+                )
 
     def test_cleared_time_entry_can_be_recorded_again(self):
         project = self._make_project(target_beneficiaries=1)
@@ -396,3 +467,40 @@ class ProjectGroupEnrollmentTargetBeneficiariesTest(TestCase):
         self.assertIn('already attached to another project in this phase', message)
         self.assertIn('GRP1', message)
         self.assertIn(assigned_project.name, message)
+
+    def test_group_assignment_conflict_query_uses_group_candidates(self):
+        assigned_project = create_project(
+            f'Assigned group project {uuid_lib.uuid4()}',
+            self.benefit_plan,
+            self.user.username,
+            allows_multiple_enrollments=False,
+        )
+        target_project = create_project(
+            f'Target group project {uuid_lib.uuid4()}',
+            self.benefit_plan,
+            self.user.username,
+            allows_multiple_enrollments=True,
+        )
+        ProjectEnrollmentService(
+            self.user, ProjectEnrollmentService.GROUP
+        ).enroll_project({
+            'ids': [self.group_beneficiary_uuids[0]],
+            'project_id': str(assigned_project.id),
+        })
+        info = SimpleNamespace(context=SimpleNamespace(user=self.user))
+
+        with patch("project_social_protection.schema.Query._check_permissions"), \
+                patch.object(
+                    Project,
+                    "get_queryset",
+                    return_value=Project.objects.filter(pk=target_project.pk),
+                ):
+            conflicts = Query().resolve_project_assignment_conflicts(
+                info,
+                target_project.pk,
+                [self.group_beneficiary_uuids[0]],
+                group=True,
+            )
+
+        self.assertEqual(len(conflicts), 1)
+        self.assertIsNone(conflicts[0]["project_name"])

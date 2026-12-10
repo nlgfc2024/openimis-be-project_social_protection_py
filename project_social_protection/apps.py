@@ -3,9 +3,10 @@ import json
 
 from django.apps import AppConfig
 from django.core.exceptions import ValidationError
+from django.db import DatabaseError
 
 from core.module_config_registry import register_reloader, register_validator
-from project_social_protection.training_form_config import normalize_training_form
+from project_social_protection.training_form_config import normalize_training_form, unknown_programme_codes
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,20 @@ class ProjectSocialProtectionConfig(AppConfig):
 
         cfg = ModuleConfiguration.get_or_default(self.name, DEFAULT_CONFIG)
         self.__load_config(cfg)
+        self._warn_unknown_programme_codes(cfg)
         register_reloader(self.name, self._reload_module_config)
         register_validator(self.name, self.validate_configuration)
+
+    @staticmethod
+    def _warn_unknown_programme_codes(cfg):
+        # Startup must not fail: benefit plans may not exist yet (fresh database, migrate, tests).
+        try:
+            unknown = unknown_programme_codes(cfg.get('training_form'))
+        except DatabaseError:
+            return
+        if unknown:
+            logger.warning('training_form.programs has no benefit plan with the code %s; '
+                           'those programme overrides are ignored.', ', '.join(f'"{code}"' for code in unknown))
 
     @staticmethod
     def validate_configuration(instance):
@@ -75,6 +88,11 @@ class ProjectSocialProtectionConfig(AppConfig):
         if not isinstance(config, dict) or config.get('project_type', 'WORK') not in ('WORK', 'TRAINING'):
             raise ValidationError({'config': 'project_type must be WORK or TRAINING.'})
         normalize_training_form(config.get('training_form'), config.get('max_target_beneficiaries', DEFAULT_MAX_TARGET_BENEFICIARIES))
+        unknown = unknown_programme_codes(config.get('training_form'))
+        if unknown:
+            raise ValidationError({'config': (
+                'training_form.programs keys must be benefit plan codes; no benefit plan has the code '
+                + ', '.join(f'"{code}"' for code in unknown) + '.')})
 
     def _reload_module_config(self, instance):
         try:

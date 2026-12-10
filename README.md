@@ -42,8 +42,7 @@ TA (`location`) is required only when its configured `required` value is true.
 When TA is optional and omitted, the selected District is saved as the Training's
 geographic scope. Keep District available or supply its default UUID. District-only
 Training codes use zeroes in the TA segment; geographic access checks still apply.
-Programme comes from the route, status starts in PREPARATION and topic count is
-derived, so those three stay read-only. Training creation always uses all programme
+Programme comes from the route, creation displays PREPARATION, and the topic count is derived. Training creation always uses all programme
 modules; module defaults and module-list inputs are not accepted. The generated
 code is not a creation input.
 
@@ -95,8 +94,9 @@ remain unchanged. A missing percentage reports the required-value error first.
 
 ## Training completion and disqualification
 
-A Training starts in PREPARATION and its status then progresses like any project;
-attendance is recorded only while it is IN_PROGRESS.
+A new Training form displays PREPARATION. Saving it sets INITIATED and allows
+beneficiary assignment. Saving the first attendance entry moves it to IN_PROGRESS.
+An editor completes the Training manually.
 
 A programme that sets `BenefitPlan.json_ext.training_disqualification_percentage`
 (UMEP: 90) runs non-continuous trainings. When one of its Trainings is set to
@@ -232,6 +232,9 @@ remain in effect; anonymous callers cannot use those bypasses to mutate data.
 Programme-specific Training fields use `training_form.programs.<RMEP_PROGRAM_CODE>.fields` for
 RMEP and `training_form.programs.<UPG_PROGRAM_CODE>.fields` for UPG. Keys match the selected
 BenefitPlan's `code` value. Replace `<UPG_PROGRAM_CODE>` with the actual UPG code.
+Saving the configuration is rejected, naming the key, when a programme key matches no
+benefit plan code (deleted plans excluded), so create the benefit plans first. At startup
+the same mismatch is only logged as a warning, and that programme keeps the shared rules.
 Each programme overrides shared `training_form.fields` property by property;
 unmatched programmes retain shared rules. Set `visible: false` to remove an
 optional field. Visibility, required, readOnly and default are all supported.
@@ -259,7 +262,7 @@ programme labels, form configuration and mutations respect programme assignments
 editing/deleting a shared module requires access to every linked programme.
 Deleted module names may be reused after migration 0013; live Activity names
 remain unique. This also allows reuse of deleted WORK Activity names.
-The configuration example uses placeholder programme codes.
+The configuration example uses placeholder programme codes; saving it unchanged is rejected.
 
 Migrations 0009/0011/0012 are retained because they have already been applied
 locally. Migration 0013 changes only name uniqueness, without deleting records.

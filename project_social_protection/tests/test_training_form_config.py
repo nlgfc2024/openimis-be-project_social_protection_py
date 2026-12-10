@@ -6,8 +6,11 @@ from unittest.mock import patch
 import graphene
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import ValidationError
+from django.db import DatabaseError
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
+from core.test_helpers import create_test_interactive_user
+from social_protection.models import BenefitPlan
 from project_social_protection.apps import ProjectSocialProtectionConfig
 from project_social_protection.models import Project
 from project_social_protection.schema import Query
@@ -60,7 +63,9 @@ class TrainingFormConfigurationTest(SimpleTestCase):
 
     def test_documented_example_is_valid(self):
         example = Path(__file__).resolve().parents[2] / 'training-form-config.example.json'
-        ProjectSocialProtectionConfig.validate_configuration(SimpleNamespace(config=example.read_text()))
+        # Its placeholder programme codes are covered by TrainingFormProgrammeCodeTest.
+        with patch('project_social_protection.apps.unknown_programme_codes', return_value=[]):
+            ProjectSocialProtectionConfig.validate_configuration(SimpleNamespace(config=example.read_text()))
 
     def test_defaults_and_visibility_of_optional_fields(self):
         config = normalize_training_form({'fields': {'hotspot': {'visible': False}}})
@@ -106,6 +111,52 @@ class TrainingFormConfigurationTest(SimpleTestCase):
             instance._reload_module_config(SimpleNamespace(config=json.dumps({'training_form': {
                 'fields': {'name': {'required': False}}}})))
             self.assertEqual(ProjectSocialProtectionConfig.training_form, previous)
+
+
+class TrainingFormProgrammeCodeTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = create_test_interactive_user(username='training_form_codes_admin')
+        cls.plan = BenefitPlan(code='TF-LIVE', name='Training form live plan', type='GROUP')
+        cls.plan.save(username=cls.admin.username)
+        cls.deleted_plan = BenefitPlan(code='TF-GONE', name='Training form deleted plan', type='GROUP')
+        cls.deleted_plan.save(username=cls.admin.username)
+        cls.deleted_plan.delete(username=cls.admin.username)
+
+    def validate(self, *codes):
+        programs = {code: {'fields': {'knownPlace': {'default': code}}} for code in codes}
+        ProjectSocialProtectionConfig.validate_configuration(SimpleNamespace(config=json.dumps({
+            'training_form': {'programs': programs}})))
+
+    def test_existing_benefit_plan_codes_are_accepted(self):
+        self.validate()
+        self.validate('TF-LIVE')
+
+    def test_unknown_or_deleted_codes_are_rejected_by_name(self):
+        for codes, named in ((['TF-LIVE', 'TF-TYPO'], '"TF-TYPO"'), (['TF-GONE'], '"TF-GONE"')):
+            with self.subTest(codes=codes), self.assertRaisesMessage(ValidationError, named):
+                self.validate(*codes)
+
+    def test_startup_warns_about_unknown_codes_without_failing(self):
+        config = {'training_form': {'programs': {
+            code: {'fields': {}} for code in ('TF-LIVE', 'TF-TYPO', 'TF-GONE')}}}
+        with self.assertLogs('project_social_protection.apps', 'WARNING') as logs:
+            ProjectSocialProtectionConfig._warn_unknown_programme_codes(config)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('"TF-GONE", "TF-TYPO"', logs.output[0])
+        with self.assertNoLogs('project_social_protection.apps', 'WARNING'):
+            ProjectSocialProtectionConfig._warn_unknown_programme_codes({'training_form': {'programs': {
+                'TF-LIVE': {'fields': {}}}}})
+
+    def test_startup_skips_the_check_when_benefit_plans_cannot_be_read(self):
+        with patch('project_social_protection.apps.unknown_programme_codes', side_effect=DatabaseError), \
+                self.assertNoLogs('project_social_protection.apps', 'WARNING'):
+            ProjectSocialProtectionConfig._warn_unknown_programme_codes({'training_form': {}})
+
+    def test_documented_example_is_rejected_until_its_placeholders_are_replaced(self):
+        example = Path(__file__).resolve().parents[2] / 'training-form-config.example.json'
+        with self.assertRaisesMessage(ValidationError, '"REPLACE_WITH_RMEP_PROGRAM_CODE", "REPLACE_WITH_UPG_PROGRAM_CODE"'):
+            ProjectSocialProtectionConfig.validate_configuration(SimpleNamespace(config=example.read_text()))
 
 
 @override_settings(ROW_SECURITY=False, MODE='dev')
