@@ -29,9 +29,9 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         self.addCleanup(configuration.stop)
         self.catalogue = TrainingModuleService(self.admin)
         self.a_module = self.catalogue.save('A Entrepreneurship', [self.plan.pk], [
-            {'code': 'E01', 'name': 'Business idea'}, {'code': 'E02', 'name': 'Starting a business'}])
+            {'code': 'AE01', 'name': 'Business idea'}, {'code': 'AE02', 'name': 'Starting a business'}])
         self.b_module = self.catalogue.save('B Management', [self.plan.pk], [
-            {'code': 'B01', 'name': 'Business records'}])
+            {'code': 'BM01', 'name': 'Business records'}])
 
     def create_result(self, **data):
         payload = {'name': 'Training', 'benefit_plan': self.plan, 'location': self.ta, 'target_beneficiaries': 10}
@@ -59,19 +59,19 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         project = self.create()
         self.assertIsNone(project.activity_id)
         self.assertEqual(project.working_days, 3)
-        self.assertEqual([row[1] for row in self.snapshot(project)], ['E01', 'E02', 'B01'])
+        self.assertEqual([row[1] for row in self.snapshot(project)], ['AE01', 'AE02', 'BM01'])
         self.assertTrue(all(topic.history.exists() for topic in project.training_topics.all()))
 
     def test_explicit_selection_creates_and_updates_topics_before_attendance(self):
         project = self.create(module_ids=[self.b_module.pk])
         self.assertEqual(project.working_days, 1)
-        self.assertEqual([row[1] for row in self.snapshot(project)], ['B01'])
+        self.assertEqual([row[1] for row in self.snapshot(project)], ['BM01'])
         old_ids = list(project.training_topics.values_list('pk', flat=True))
         self.assertTrue(ProjectService(self.admin).update({
             'id': project.pk, 'module_ids': [self.a_module.pk]})['success'])
         project.refresh_from_db()
         self.assertEqual(project.working_days, 2)
-        self.assertEqual([row[1] for row in self.snapshot(project)], ['E01', 'E02'])
+        self.assertEqual([row[1] for row in self.snapshot(project)], ['AE01', 'AE02'])
         self.assertFalse(ProjectTopic.objects.filter(pk__in=old_ids, is_deleted=False).exists())
         self.assertTrue(ProjectTopic.history.filter(id__in=old_ids, is_deleted=True).exists())
 
@@ -122,12 +122,12 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         topics = list(self.a_module.topics.all())
         self.catalogue.save('Changed module', [self.plan.pk], [
             {'id': topics[1].pk, 'code': 'RENAMED', 'name': 'Changed topic'},
-            {'id': topics[0].pk, 'code': 'E01', 'name': topics[0].name},
-            {'code': 'E03', 'name': 'New topic'}], self.a_module.pk)
+            {'id': topics[0].pk, 'code': 'AE01', 'name': topics[0].name},
+            {'code': 'AE03', 'name': 'New topic'}], self.a_module.pk)
         self.catalogue.save('C New module', [self.plan.pk], [{'code': 'C01', 'name': 'New module topic'}])
         self.assertTrue(ProjectService(self.admin).update({'id': project.pk, 'name': 'Edited training'})['success'])
         self.assertEqual(list(project.training_topics.values_list('topic_id', 'sequence')), original)
-        self.assertEqual([row[1] for row in self.snapshot(project)], ['E01', 'RENAMED', 'B01'])
+        self.assertEqual([row[1] for row in self.snapshot(project)], ['AE01', 'AE02', 'BM01'])
         self.assertEqual(self.snapshot(project)[1][2:], ('Changed topic', 'Changed module'))
         project.refresh_from_db()
         self.assertEqual(project.working_days, 3)
@@ -229,7 +229,7 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         node = result.data['project']['edges'][0]['node']
         self.assertEqual(node['workingDays'], 3)
         self.assertFalse(node['trainingModulesLocked'])
-        self.assertEqual([row['code'] for row in node['trainingTopics']], ['E01', 'E02', 'B01'])
+        self.assertEqual([row['code'] for row in node['trainingTopics']], ['AE01', 'AE02', 'BM01'])
         self.assertEqual(len(node['trainingModules']), 2)
         self.assertEqual(len(result.data['beneficiaryProjectEnrollment']['edges'][0]['node']['moduleCompletion']), 2)
         BeneficiaryProjectTimeEntry(enrollment=enrollment, day_number=1, percent_complete=0).save(user=self.admin)
@@ -252,7 +252,7 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         project = self.create()
         original = self.snapshot(project)
         topics = [{'id': topic.pk, 'code': topic.code, 'name': topic.name} for topic in self.a_module.topics.all()]
-        self.catalogue.save(self.a_module.name, [self.plan.pk], [*topics, {'code': 'E03', 'name': 'New'}], self.a_module.pk)
+        self.catalogue.save(self.a_module.name, [self.plan.pk], [*topics, {'code': 'AE03', 'name': 'New'}], self.a_module.pk)
         self.assertTrue(ProjectService(self.admin).update({'id': project.pk,
             'module_ids': [self.b_module.pk, self.a_module.pk]})['success'])
         self.assertEqual(self.snapshot(project), original)
@@ -281,7 +281,7 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         }''', variable_values={'id': str(project.pk)}, context_value=request)
         self.assertIsNone(result.errors, result.errors)
         first = result.data['project']['edges'][0]['node']['trainingTopics'][0]
-        self.assertEqual(first, {'sequence': 1, 'code': 'NEW_CODE', 'name': 'Renamed topic',
+        self.assertEqual(first, {'sequence': 1, 'code': 'AE01', 'name': 'Renamed topic',
                                  'module': {'name': 'Renamed module'}})
 
 
@@ -320,21 +320,29 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         self.a_module.refresh_from_db()
         self.assertTrue(self.a_module.is_deleted)
 
-    def test_training_attendance_is_writable_only_in_progress(self):
-        project = self.create()
-        enrollment = self.enrollment(project)
+    def test_first_saved_attendance_starts_training_and_completion_is_manual(self):
+        project = self.create(allows_multiple_enrollments=True)
+        self.assertEqual(project.status, 'INITIATED')
         service = ProjectEnrollmentService(self.admin, ProjectEnrollmentService.INDIVIDUAL)
+        service.enroll_project({'project_id': project.pk, 'ids': [self.beneficiaries[0].pk]})
+        enrollment = BeneficiaryProjectEnrollment.objects.get(project=project, is_deleted=False)
         entry = {'enrollment_id': str(enrollment.pk), 'day_number': 1, 'percent_complete': 100}
-        for status in ['INITIATED', 'PREPARATION', 'COMPLETED']:
-            project.status = status
-            project.save(user=self.admin)
-            with self.assertRaisesMessage(ValidationError, 'IN_PROGRESS'):
-                service.bulk_update_time_entries({'time_entries': [entry]})
-            enrollment.project = project
-            with self.assertRaisesMessage(ValidationError, 'IN_PROGRESS'):
-                BeneficiaryProjectTimeEntry(enrollment=enrollment, day_number=1, percent_complete=100).clean()
+        project_service = ProjectService(self.admin)
+        with self.assertRaises(ValidationError):
+            project_service.update({'id': project.pk, 'status': 'COMPLETED'})
+        service.bulk_update_time_entries({'time_entries': [{**entry, 'clear': True}]})
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'INITIATED')
         self.assertFalse(enrollment.time_entries.exists())
-        project.status = 'IN_PROGRESS'
-        project.save(user=self.admin)
         service.bulk_update_time_entries({'time_entries': [entry]})
         self.assertEqual(enrollment.time_entries.get().percent_complete, 100)
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'IN_PROGRESS')
+
+        self.assertTrue(project_service.update({'id': project.pk, 'status': 'COMPLETED'})['success'])
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'COMPLETED')
+        with self.assertRaises(ValidationError):
+            service.bulk_update_time_entries({'time_entries': [entry]})
+        with self.assertRaises(ValidationError):
+            service.enroll_project({'project_id': project.pk, 'ids': []})

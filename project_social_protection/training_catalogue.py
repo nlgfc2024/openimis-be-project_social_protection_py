@@ -1,9 +1,9 @@
 """Atomic, permission-checked administration of programme training modules."""
+import re
 from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
-from uuid import uuid4
 from django.utils.translation import gettext as _
 
 from social_protection.models import BenefitPlan
@@ -37,6 +37,26 @@ def _minimum_attendance(value):
     return number
 
 
+def _new_topic_codes(module, name):
+    words = re.findall(r'[^\W\d_]+', name)
+    prefix = (''.join(word[0] for word in words).upper() or 'T')[:48]
+    used_codes = set(ActivityTopic.objects.filter(
+        is_deleted=False, code__startswith=prefix,
+    ).values_list('code', flat=True))
+    number = 0
+    if module is not None:
+        pattern = re.compile(re.escape(prefix) + r'([0-9]+)')
+        for code in module.topics.filter(code__startswith=prefix).values_list('code', flat=True):
+            match = pattern.fullmatch(code)
+            if match:
+                number = max(number, int(match[1]))
+    while True:
+        number += 1
+        code = f'{prefix}{number:02d}'
+        if code not in used_codes:
+            yield code
+
+
 class TrainingModuleService:
     def __init__(self, user):
         self.user = user
@@ -45,12 +65,14 @@ class TrainingModuleService:
         """Create or update a module. A blank minimum attendance keeps the module's
         current value (the default for a new module)."""
         require_catalogue_permission(self.user, 'update' if module_id else 'create')
-        try:
-            with transaction.atomic():
-                return self._save(name, programme_ids, topics, module_id, minimum_attendance_percentage)
-        except IntegrityError as error:
-            # Concurrent requests can pass preflight uniqueness checks together.
-            raise ValidationError(_('A module name or topic code already exists. Reload and try again.')) from error
+        for attempt in range(3):
+            try:
+                with transaction.atomic():
+                    return self._save(name, programme_ids, topics, module_id, minimum_attendance_percentage)
+            except IntegrityError as error:
+                constraint = getattr(getattr(error.__cause__, 'diag', None), 'constraint_name', None)
+                if constraint != 'uniq_live_activity_topic_code' or attempt == 2:
+                    raise ValidationError(_('A module name or topic code already exists. Reload and try again.')) from error
 
     def _save(self, name, programme_ids, topics, module_id, minimum_attendance_percentage):
         name = _text(name, _('Module name'), 255)
@@ -78,21 +100,15 @@ class TrainingModuleService:
             raise ValidationError(_('A training module must contain at least one topic.'))
         existing = {str(topic.pk): topic for topic in ActivityTopic.objects.select_for_update().filter(
             activity=module, is_deleted=False)} if module else {}
-        prepared, codes, ids = [], set(), set()
+        prepared, ids = [], set()
         for row in topics:
-            code = _text(row.get('code'), _('Topic code'), 64)
             topic_name = _text(row.get('name'), _('Topic name'), 255)
             topic_id = str(row['id']) if row.get('id') else None
-            if code in codes:
-                raise ValidationError(_('Topic codes must be unique.'))
             if topic_id and (topic_id not in existing or topic_id in ids):
                 raise ValidationError(_('Invalid or repeated topic ID for this module.'))
-            codes.add(code)
             if topic_id:
                 ids.add(topic_id)
-            prepared.append((existing.get(topic_id), code, topic_name))
-        if ActivityTopic.objects.filter(code__in=codes, is_deleted=False).exclude(pk__in=existing).exists():
-            raise ValidationError(_('A topic code already exists in another module.'))
+            prepared.append((existing.get(topic_id), topic_name))
 
         if module is None:
             module = Activity(name=name)
@@ -110,15 +126,10 @@ class TrainingModuleService:
             else:
                 topic.sequence = offset
             topic.save(user=self.user)
-        # Vacate old codes too, permitting atomic code swaps between retained topics.
-        # The saved historical row keeps the original code and the final save records
-        # the new one. Temporary codes are private to this transaction.
-        for topic, code, _name in prepared:
-            if topic and topic.code != code:
-                ActivityTopic.objects.filter(pk=topic.pk).update(code=f'__reorder_{uuid4().hex}')
-        for sequence, (topic, code, topic_name) in enumerate(prepared, start=1):
-            topic = topic or ActivityTopic(activity=module)
-            topic.code, topic.name, topic.sequence = code, topic_name, sequence
+        codes = _new_topic_codes(module, name)
+        for sequence, (topic, topic_name) in enumerate(prepared, start=1):
+            topic = topic or ActivityTopic(activity=module, code=next(codes))
+            topic.name, topic.sequence = topic_name, sequence
             topic.save(user=self.user)
         # HistoryBusinessModel's inherited history does not track plain M2M links.
         # Keep an audited snapshot so programme links and full list edits are visible.
