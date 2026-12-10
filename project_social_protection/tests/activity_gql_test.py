@@ -1,7 +1,9 @@
 import json
+from django.db import IntegrityError, transaction
 from django.utils.translation import gettext as _
 from core.models.openimis_graphql_test_case import openIMISGraphQLTestCase, BaseTestContext
 from core.test_helpers import create_test_interactive_user, create_test_role
+from project_social_protection.models import Activity
 from project_social_protection.tests.test_helpers import find_or_create_activity
 
 
@@ -73,6 +75,13 @@ class ActivitiesGQLTest(openIMISGraphQLTestCase):
             [(edge['node']['name'], edge['node']['abbreviation']) for edge in nodes],
             [("School Enrollment Drive", "SED")],
         )
+
+    def test_live_activity_abbreviation_is_unique(self):
+        duplicate = Activity(name="Duplicate School Activity", abbreviation="SED")
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                duplicate.save(username=self.user.username)
 
     def test_activity_query_permission(self):
         query_str = '''
