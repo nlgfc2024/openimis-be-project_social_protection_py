@@ -145,6 +145,12 @@ IDs to edit/reorder, and omit removed topics to soft-delete them. Topic codes ar
 unique among all live topics. Legacy WORK Activities do not require programme
 links or topics and continue to use the existing Activity query.
 
+Each module has a `minimumAttendancePercentage` (default 80): the share of the
+module's topics a participant must attend before the attendance-grant rule pays
+them. Create/update accept it as an optional input, and a blank value keeps the
+module's current one. Values must be above 0 and at most 100, with at most two
+decimals. `training_module_completion` returns it with each module's row.
+
 Topic changes have their own history. Each module save also records programme IDs
 and the ordered topics under `json_ext.training_catalogue` so its existing history
 captures M2M association changes. Deleting modules/topics retains the rows and
