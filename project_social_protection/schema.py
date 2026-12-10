@@ -39,6 +39,7 @@ from project_social_protection.gql_queries import (
 from project_social_protection.models import Activity, Project
 from project_social_protection.export_mixin import ExportableProjectQueryMixin
 from project_social_protection.validation import validate_project_unique_name
+from project_social_protection.services import ProjectEnrollmentService
 from project_social_protection.catalogue_mutations import (
     CreateTrainingModule, UpdateTrainingModule, DeleteTrainingModule,
 )
@@ -133,6 +134,24 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
         search=graphene.String(),
         sort_alphabetically=graphene.Boolean(),
     )
+
+    blocked_work_beneficiary_ids = graphene.List(
+        graphene.NonNull(graphene.UUID),
+        project_id=graphene.UUID(required=True),
+        beneficiary_ids=graphene.List(graphene.NonNull(graphene.UUID), required=True),
+        is_group=graphene.Boolean(required=True),
+        required=True,
+    )
+
+    def resolve_blocked_work_beneficiary_ids(self, info, project_id, beneficiary_ids, is_group):
+        user = info.context.user
+        Query._check_permissions(user, ProjectSocialProtectionConfig.gql_project_beneficiary_enroll_perms)
+        project = Project.get_queryset(None, user).filter(pk=project_id, is_deleted=False).first()
+        if project is None:
+            raise PermissionDenied(_("unauthorized"))
+        require_benefit_plan_access(user, project.benefit_plan_id)
+        enrollment_type = ProjectEnrollmentService.GROUP if is_group else ProjectEnrollmentService.INDIVIDUAL
+        return ProjectEnrollmentService(user, enrollment_type).blocked_work_beneficiaries(project, beneficiary_ids)
 
     # Enrollment reads (replace the former Beneficiary.projectEnrollments field).
     beneficiary_project_enrollment = OrderedDjangoFilterConnectionField(
