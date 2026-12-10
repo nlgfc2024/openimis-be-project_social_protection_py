@@ -120,6 +120,12 @@ class ProjectService(BaseService):
                 raise ValidationError(_(
                     "A completed training of a programme that disqualifies participants cannot be reopened."
                 ))
+            allowed_transitions = {
+                (ProjectStatus.IN_PROGRESS, ProjectStatus.COMPLETED),
+                (ProjectStatus.COMPLETED, ProjectStatus.IN_PROGRESS),
+            }
+            if (project.status, status) not in allowed_transitions:
+                raise ValidationError(_('A training can only be completed manually after attendance has started.'))
             completing = disqualifying and project.status != ProjectStatus.COMPLETED \
                 and status == ProjectStatus.COMPLETED
         return self._save_project(obj_data, project, disqualify=completing)
@@ -129,6 +135,8 @@ class ProjectService(BaseService):
         try:
             with transaction.atomic():
                 topics = prepare_training_topics(data, project)
+                if project is None and data.get('project_type') == 'TRAINING':
+                    data['status'] = ProjectStatus.INITIATED
                 result = getattr(super(), operation)(data)
                 if result['success']:
                     saved = Project.objects.get(pk=result['data']['id'])
@@ -153,6 +161,8 @@ class ProjectService(BaseService):
         validate_destination(self.user, {}, obj_)
         self.validation_class.validate_undo_delete(obj_data)
         obj_.is_deleted = False
+        if obj_.project_type == 'TRAINING' and obj_.status == ProjectStatus.PREPARATION:
+            obj_.status = ProjectStatus.INITIATED
         obj_.save(user=self.user)
         return {
             "success": True,
@@ -257,6 +267,10 @@ class ProjectEnrollmentService:
         # Lock the project row for the duration so concurrent enrolls of the same
         # project serialize (avoids the read-then-write race on the exclusive-enroll check).
         project = authorized_project(self.user, project_id)
+        if project.project_type == 'TRAINING' and project.status not in (
+            ProjectStatus.INITIATED, ProjectStatus.IN_PROGRESS,
+        ):
+            raise ValidationError(_('Beneficiaries can only be assigned to an initiated or in-progress training.'))
         enrollment_model = self.config['enrollment_model']
         fk_field = self.config['fk_field']
 
@@ -398,9 +412,11 @@ class ProjectEnrollmentService:
         if enrollment_ids - valid_enrollment_ids:
             raise PermissionDenied(_("unauthorized"))
 
-        if any(enrollment.project.project_type == 'TRAINING' and enrollment.project.status != 'IN_PROGRESS'
+        if any(enrollment.project.project_type == 'TRAINING' and enrollment.project.status not in (
+                   ProjectStatus.INITIATED, ProjectStatus.IN_PROGRESS,
+               )
                for enrollment in enrollment_map.values()):
-            raise ValidationError(_('Training attendance can only be recorded while IN_PROGRESS.'))
+            raise ValidationError(_('Training attendance can only be recorded while IN_PROGRESS or INITIATED.'))
 
         supplied_ids = {entry['id'] for entry in time_entries_data if entry.get('id')}
         existing_entries = {
@@ -504,3 +520,11 @@ class ProjectEnrollmentService:
             user=self.user,
             include_deleted=True,
         )
+        started_projects = {}
+        for entry in time_entries_data:
+            project = enrollment_map[str(entry['enrollment_id'])].project
+            if project.project_type == 'TRAINING' and project.status == ProjectStatus.INITIATED:
+                started_projects[project.pk] = project
+        for project in started_projects.values():
+            project.status = ProjectStatus.IN_PROGRESS
+            project.save(user=self.user)

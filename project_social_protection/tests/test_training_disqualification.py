@@ -122,10 +122,9 @@ class TrainingDisqualificationTest(ProjectDistrictScopeFixtures, TestCase):
         payload = {'name': 'Progressing', 'benefit_plan': self.plan, 'location': self.ta, 'target_beneficiaries': 10}
         with patch.object(ProjectSocialProtectionConfig, 'project_type', 'TRAINING'):
             project = Project.objects.get(pk=ProjectService(self.admin).create(payload)['data']['id'])
-        self.assertEqual(project.status, 'PREPARATION')
-        self.assertTrue(ProjectService(self.admin).update({'id': project.id, 'status': 'IN_PROGRESS'})['success'])
-        project.refresh_from_db()
-        self.assertEqual(project.status, 'IN_PROGRESS')
+        self.assertEqual(project.status, 'INITIATED')
+        with self.assertRaises(ValidationError):
+            ProjectService(self.admin).update({'id': project.id, 'status': 'IN_PROGRESS'})
 
     def test_the_mutation_log_reports_how_many_were_suspended(self):
         project = self.training([[1, 2, 3], [2]])

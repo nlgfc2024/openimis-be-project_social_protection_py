@@ -317,21 +317,29 @@ class TrainingTopicsTest(ProjectDistrictScopeFixtures, TestCase):
         self.a_module.refresh_from_db()
         self.assertTrue(self.a_module.is_deleted)
 
-    def test_training_attendance_is_writable_only_in_progress(self):
-        project = self.create()
-        enrollment = self.enrollment(project)
+    def test_first_saved_attendance_starts_training_and_completion_is_manual(self):
+        project = self.create(allows_multiple_enrollments=True)
+        self.assertEqual(project.status, 'INITIATED')
         service = ProjectEnrollmentService(self.admin, ProjectEnrollmentService.INDIVIDUAL)
+        service.enroll_project({'project_id': project.pk, 'ids': [self.beneficiaries[0].pk]})
+        enrollment = BeneficiaryProjectEnrollment.objects.get(project=project, is_deleted=False)
         entry = {'enrollment_id': str(enrollment.pk), 'day_number': 1, 'percent_complete': 100}
-        for status in ['INITIATED', 'PREPARATION', 'COMPLETED']:
-            project.status = status
-            project.save(user=self.admin)
-            with self.assertRaisesMessage(ValidationError, 'IN_PROGRESS'):
-                service.bulk_update_time_entries({'time_entries': [entry]})
-            enrollment.project = project
-            with self.assertRaisesMessage(ValidationError, 'IN_PROGRESS'):
-                BeneficiaryProjectTimeEntry(enrollment=enrollment, day_number=1, percent_complete=100).clean()
+        project_service = ProjectService(self.admin)
+        with self.assertRaises(ValidationError):
+            project_service.update({'id': project.pk, 'status': 'COMPLETED'})
+        service.bulk_update_time_entries({'time_entries': [{**entry, 'clear': True}]})
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'INITIATED')
         self.assertFalse(enrollment.time_entries.exists())
-        project.status = 'IN_PROGRESS'
-        project.save(user=self.admin)
         service.bulk_update_time_entries({'time_entries': [entry]})
         self.assertEqual(enrollment.time_entries.get().percent_complete, 100)
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'IN_PROGRESS')
+
+        self.assertTrue(project_service.update({'id': project.pk, 'status': 'COMPLETED'})['success'])
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'COMPLETED')
+        with self.assertRaises(ValidationError):
+            service.bulk_update_time_entries({'time_entries': [entry]})
+        with self.assertRaises(ValidationError):
+            service.enroll_project({'project_id': project.pk, 'ids': []})
