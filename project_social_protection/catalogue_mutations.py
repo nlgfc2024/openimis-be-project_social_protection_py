@@ -17,6 +17,8 @@ class TrainingModuleInput(OpenIMISMutation.Input):
     name = graphene.String(required=True)
     programme_ids = graphene.List(graphene.NonNull(graphene.UUID), required=True)
     topics = graphene.List(graphene.NonNull(TrainingTopicInput), required=True)
+    # Percentage of the module's topics a participant must attend; blank keeps the current value.
+    minimum_attendance_percentage = graphene.Decimal(required=False)
 
 
 class CreateTrainingModule(BaseMutation):
@@ -33,7 +35,8 @@ class CreateTrainingModule(BaseMutation):
 
     @classmethod
     def _mutate(cls, user, **data):
-        TrainingModuleService(user).save(data['name'], data['programme_ids'], data['topics'])
+        TrainingModuleService(user).save(data['name'], data['programme_ids'], data['topics'],
+                                         minimum_attendance_percentage=data.get('minimum_attendance_percentage'))
 
 
 class UpdateTrainingModule(BaseMutation):
@@ -50,7 +53,8 @@ class UpdateTrainingModule(BaseMutation):
 
     @classmethod
     def _mutate(cls, user, **data):
-        TrainingModuleService(user).save(data['name'], data['programme_ids'], data['topics'], data['id'])
+        TrainingModuleService(user).save(data['name'], data['programme_ids'], data['topics'], data['id'],
+                                         data.get('minimum_attendance_percentage'))
 
 
 class DeleteTrainingModule(BaseMutation):

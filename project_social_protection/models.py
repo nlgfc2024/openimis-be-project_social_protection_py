@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.db import models
 from django.utils.translation import gettext as _
 from django.core.exceptions import ValidationError
@@ -11,6 +13,8 @@ from core.models import UUIDModel, ObjectMutation, MutationLog
 from social_protection.models import BeneficiaryStatus
 from social_protection.benefit_plan_access import filter_queryset_by_benefit_plan
 from project_social_protection.scope import allowed_project_location_ids
+
+DEFAULT_MINIMUM_ATTENDANCE_PERCENTAGE = Decimal('80')
 
 
 # NOTE ON TABLE NAMES
@@ -26,6 +30,11 @@ class Activity(core_models.HistoryBusinessModel):
     name = models.CharField(max_length=255, null=False, db_index=True)
     benefit_plans = models.ManyToManyField('social_protection.BenefitPlan', blank=True,
                                          related_name='training_modules')
+    # Training modules only: the attendance a participant needs in this module, as a
+    # percentage of its topics, before the attendance-grant rule pays them.
+    minimum_attendance_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, default=DEFAULT_MINIMUM_ATTENDANCE_PERCENTAGE,
+        validators=[MinValueValidator(Decimal('0.01')), MaxValueValidator(Decimal('100'))])
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["name"], condition=models.Q(is_deleted=False),

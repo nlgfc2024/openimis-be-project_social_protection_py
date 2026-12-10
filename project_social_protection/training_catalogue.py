@@ -1,4 +1,6 @@
 """Atomic, permission-checked administration of programme training modules."""
+from decimal import Decimal, InvalidOperation
+
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from uuid import uuid4
@@ -23,21 +25,37 @@ def _text(value, label, max_length):
     return value.strip()
 
 
+def _minimum_attendance(value):
+    """A percentage above 0 and at most 100, with at most two decimals."""
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        number = None
+    if isinstance(value, bool) or number is None or not number.is_finite() or not 0 < number <= 100 \
+            or number != number.quantize(Decimal('0.01')):
+        raise ValidationError(_('Minimum attendance must be a percentage above 0 and at most 100.'))
+    return number
+
+
 class TrainingModuleService:
     def __init__(self, user):
         self.user = user
 
-    def save(self, name, programme_ids, topics, module_id=None):
+    def save(self, name, programme_ids, topics, module_id=None, minimum_attendance_percentage=None):
+        """Create or update a module. A blank minimum attendance keeps the module's
+        current value (the default for a new module)."""
         require_catalogue_permission(self.user, 'update' if module_id else 'create')
         try:
             with transaction.atomic():
-                return self._save(name, programme_ids, topics, module_id)
+                return self._save(name, programme_ids, topics, module_id, minimum_attendance_percentage)
         except IntegrityError as error:
             # Concurrent requests can pass preflight uniqueness checks together.
             raise ValidationError(_('A module name or topic code already exists. Reload and try again.')) from error
 
-    def _save(self, name, programme_ids, topics, module_id):
+    def _save(self, name, programme_ids, topics, module_id, minimum_attendance_percentage):
         name = _text(name, _('Module name'), 255)
+        if minimum_attendance_percentage is not None:
+            minimum_attendance_percentage = _minimum_attendance(minimum_attendance_percentage)
         module = None
         if module_id:
             module = Activity.objects.select_for_update().filter(pk=module_id, is_deleted=False).first()
@@ -79,6 +97,8 @@ class TrainingModuleService:
         if module is None:
             module = Activity(name=name)
         module.name = name
+        if minimum_attendance_percentage is not None:
+            module.minimum_attendance_percentage = minimum_attendance_percentage
         module.save(user=self.user)
         module.benefit_plans.set(programmes)
 
