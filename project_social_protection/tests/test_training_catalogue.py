@@ -1,3 +1,4 @@
+from decimal import Decimal
 from unittest.mock import patch
 
 import graphene
@@ -210,6 +211,41 @@ class TrainingCatalogueTest(ProjectDistrictScopeFixtures, TestCase):
         self.assertEqual(journal.status, 1)
         self.assertIn('at least one topic', journal.error)
         self.assertEqual(module.topics.filter(is_deleted=False).count(), 1)
+
+    def test_minimum_attendance_defaults_to_80_and_blank_keeps_the_current_value(self):
+        module = self.create()
+        self.assertEqual(module.minimum_attendance_percentage, Decimal('80'))
+        module = self.service.save('Entrepreneurship', [self.plan.pk], self.topics(), module.pk, '90.5')
+        self.assertEqual(module.minimum_attendance_percentage, Decimal('90.5'))
+        module = self.service.save('Entrepreneurship', [self.plan.pk], self.topics(), module.pk)
+        module.refresh_from_db()
+        self.assertEqual(module.minimum_attendance_percentage, Decimal('90.50'))
+        self.assertEqual(module.history.first().minimum_attendance_percentage, Decimal('90.50'))
+
+    def test_minimum_attendance_outside_0_to_100_is_rejected_without_changes(self):
+        module = self.create()
+        for value in ('0', '-5', '100.01', '12.345', 'many', True):
+            with self.subTest(value=value), self.assertRaisesMessage(ValidationError, 'Minimum attendance'):
+                self.service.save('Renamed', [self.plan.pk], self.topics(), module.pk, value)
+        module.refresh_from_db()
+        self.assertEqual((module.name, module.minimum_attendance_percentage), ('Entrepreneurship', Decimal('80')))
+        self.assertEqual(self.service.save('Entrepreneurship', [self.plan.pk], self.topics(), module.pk, 100)
+                         .minimum_attendance_percentage, Decimal('100'))
+
+    def test_graphql_saves_and_reads_minimum_attendance(self):
+        result = self.graphql('''mutation($input: CreateTrainingModuleInput!) {
+          createTrainingModule(input: $input) {internalId}
+        }''', {'input': {
+            'name': 'Business', 'programmeIds': [str(self.plan.pk)], 'topics': self.topics(),
+            'minimumAttendancePercentage': '90'}})
+        self.assertIsNone(result.errors, result.errors)
+        journal = MutationLog.objects.get(pk=result.data['createTrainingModule']['internalId'])
+        self.assertEqual(journal.status, 2, journal.error)
+        result = self.graphql('''{ trainingModule(name: "Business") { edges { node {
+          name minimumAttendancePercentage } } } }''')
+        self.assertIsNone(result.errors, result.errors)
+        self.assertEqual(result.data['trainingModule']['edges'][0]['node'],
+                         {'name': 'Business', 'minimumAttendancePercentage': '90.00'})
 
     def test_graphql_reads_and_writes_reject_missing_rights(self):
         for user in (AnonymousUser(), self.reader):
