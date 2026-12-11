@@ -1,8 +1,9 @@
+from datetime import date
 import uuid as uuid_lib
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.test import TestCase
 
 from core.test_helpers import LogInHelper
@@ -22,7 +23,7 @@ from project_social_protection.models import (
     Project,
 )
 from project_social_protection.schema import Query
-from project_social_protection.services import ProjectEnrollmentService
+from project_social_protection.services import ProjectEnrollmentService, ProjectService
 from project_social_protection.tests.test_helpers import create_project
 
 
@@ -74,20 +75,52 @@ class ProjectEnrollmentTargetBeneficiariesTest(TestCase):
 
         self.assertEqual(
             [
-                str(pk) for pk in service.blocked_work_assignments(
+                str(pk) for pk in service.blocked_assignments(
                     current, self.beneficiary_uuids,
                 ).values_list('beneficiary_id', flat=True)
             ],
             [str(beneficiary_id)],
         )
-        self.assertFalse(service.blocked_work_assignments(other, self.beneficiary_uuids))
+        self.assertFalse(service.blocked_assignments(other, self.beneficiary_uuids))
         with self.assertRaisesRegex(ValueError, 'already attached to another project'):
             service.enroll_project({'ids': [beneficiary_id], 'project_id': str(current.pk)})
 
         other.project_type = 'TRAINING'
         type(other).objects.filter(pk=other.pk).update(project_type=other.project_type)
-        self.assertFalse(service.blocked_work_assignments(current, self.beneficiary_uuids))
+        self.assertFalse(service.blocked_assignments(current, self.beneficiary_uuids))
         service.enroll_project({'ids': [beneficiary_id], 'project_id': str(current.pk)})
+
+    def test_training_assignments_require_separate_session_dates(self):
+        first = self._make_project(
+            2, project_type='TRAINING', status='INITIATED',
+            session_start_date=date(2026, 12, 1), session_end_date=date(2026, 12, 15),
+        )
+        overlapping = self._make_project(
+            2, project_type='TRAINING', status='INITIATED', allows_multiple_enrollments=True,
+            session_start_date=date(2026, 12, 15), session_end_date=date(2026, 12, 20),
+        )
+        later = self._make_project(
+            2, project_type='TRAINING', status='INITIATED',
+            session_start_date=date(2026, 12, 16), session_end_date=date(2026, 12, 20),
+        )
+        undated = self._make_project(2, project_type='TRAINING', status='INITIATED')
+        service = ProjectEnrollmentService(self.user, ProjectEnrollmentService.INDIVIDUAL)
+        beneficiary_id = self.beneficiary_uuids[0]
+        service.enroll_project({'ids': [beneficiary_id], 'project_id': str(first.pk)})
+
+        self.assertFalse(service.blocked_assignments(first, [beneficiary_id]))
+        for project in (overlapping, undated):
+            self.assertTrue(service.blocked_assignments(project, [beneficiary_id]))
+            with self.assertRaisesRegex(ValueError, 'overlapping or incomplete session dates'):
+                service.enroll_project({'ids': [beneficiary_id], 'project_id': str(project.pk)})
+
+        self.assertFalse(service.blocked_assignments(later, [beneficiary_id]))
+        service.enroll_project({'ids': [beneficiary_id], 'project_id': str(later.pk)})
+
+        with self.assertRaisesRegex(ValidationError, 'dates conflict with another training'):
+            ProjectService(self.user).update({'id': later.pk, 'session_start_date': date(2026, 12, 15)})
+        later.refresh_from_db()
+        self.assertEqual(later.session_start_date, date(2026, 12, 16))
 
     def test_enroll_exactly_at_target_succeeds(self):
         project = self._make_project(target_beneficiaries=2)
