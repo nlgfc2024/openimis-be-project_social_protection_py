@@ -44,6 +44,7 @@ from project_social_protection.models import (
 )
 from project_social_protection.export_mixin import ExportableProjectQueryMixin
 from project_social_protection.validation import validate_project_unique_name
+from project_social_protection.services import ProjectEnrollmentService
 from project_social_protection.catalogue_mutations import (
     CreateTrainingModule, UpdateTrainingModule, DeleteTrainingModule,
 )
@@ -343,14 +344,19 @@ class Query(ExportableProjectQueryMixin, graphene.ObjectType):
             else BeneficiaryProjectEnrollment
         )
         beneficiary_field = 'group_beneficiary_id' if group else 'beneficiary_id'
-        conflict_enrollments = enrollment_model.objects.filter(
-            **{f'{beneficiary_field}__in': candidate_ids},
-            is_deleted=False,
-        ).exclude(project_id=project.id)
-        if project.allows_multiple_enrollments:
-            conflict_enrollments = conflict_enrollments.filter(
-                project__allows_multiple_enrollments=False,
-            )
+        if project.project_type == 'WORK':
+            enrollment_type = ProjectEnrollmentService.GROUP if group else ProjectEnrollmentService.INDIVIDUAL
+            service = ProjectEnrollmentService(info.context.user, enrollment_type)
+            conflict_enrollments = service.blocked_work_assignments(project, candidate_ids)
+        else:
+            conflict_enrollments = enrollment_model.objects.filter(
+                **{f'{beneficiary_field}__in': candidate_ids},
+                is_deleted=False,
+            ).exclude(project_id=project.id)
+            if project.allows_multiple_enrollments:
+                conflict_enrollments = conflict_enrollments.filter(
+                    project__allows_multiple_enrollments=False,
+                )
 
         conflict_rows = conflict_enrollments.order_by(
             beneficiary_field, 'project_id',

@@ -239,6 +239,30 @@ class ProjectEnrollmentService:
         self.enrollment_type = enrollment_type
         self.config = self.CONFIGS[enrollment_type]
 
+    def work_assignment_conflicts(self, project, beneficiary_ids):
+        return self.config['enrollment_model'].objects.filter(
+            **{f"{self.config['fk_field']}__in": beneficiary_ids},
+            is_deleted=False,
+            project__is_deleted=False,
+            project__project_type='WORK',
+            project__benefit_plan_id=project.benefit_plan_id,
+        ).exclude(project_id=project.pk)
+
+    def blocked_work_assignments(self, project, beneficiary_ids):
+        candidates = self.config['beneficiary_model'].get_queryset(None, self.user).filter(
+            pk__in=beneficiary_ids,
+            is_deleted=False,
+            status=BeneficiaryStatus.ACTIVE,
+            benefit_plan_id=project.benefit_plan_id,
+        ).values('pk')
+        fk_field = self.config['fk_field']
+        assigned_here = self.config['enrollment_model'].objects.filter(
+            project=project, is_deleted=False,
+        ).values(fk_field)
+        return self.work_assignment_conflicts(project, candidates).exclude(
+            **{f'{fk_field}__in': assigned_here},
+        )
+
     def _describe_enrollment_conflict(self, enrollment):
         """Return a user-facing description without exposing internal UUIDs."""
         if self.enrollment_type == self.INDIVIDUAL:
@@ -271,6 +295,9 @@ class ProjectEnrollmentService:
             ProjectStatus.INITIATED, ProjectStatus.IN_PROGRESS,
         ):
             raise ValidationError(_('Beneficiaries can only be assigned to an initiated or in-progress training.'))
+        if project.project_type == 'WORK':
+            # Serialize assignments across activities in this Benefit Plan.
+            BenefitPlan.objects.select_for_update().only('pk').get(pk=project.benefit_plan_id)
         enrollment_model = self.config['enrollment_model']
         fk_field = self.config['fk_field']
 
@@ -330,14 +357,16 @@ class ProjectEnrollmentService:
             }
             raise ValueError(msg)
 
-        if not project.allows_multiple_enrollments and to_enroll:
-            already_enrolled_elsewhere = enrollment_model.objects.filter(
-                **{f'{fk_field}__in': to_enroll},
-                is_deleted=False,
-            ).exclude(
-                project_id=project_id
-            ).select_related(
-                'project', *self.config['select_related']
+        if to_enroll and (project.project_type == 'WORK' or not project.allows_multiple_enrollments):
+            if project.project_type == 'WORK':
+                conflicts = self.work_assignment_conflicts(project, to_enroll)
+            else:
+                conflicts = enrollment_model.objects.filter(
+                    **{f'{fk_field}__in': to_enroll},
+                    is_deleted=False,
+                ).exclude(project_id=project_id)
+            already_enrolled_elsewhere = conflicts.select_related(
+                'project', *self.config['select_related'],
             ).order_by('project__name')
             if already_enrolled_elsewhere:
                 visible_projects = set(Project.get_queryset(None, self.user).filter(

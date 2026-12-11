@@ -65,6 +65,30 @@ class ProjectEnrollmentTargetBeneficiariesTest(TestCase):
             **kwargs,
         )
 
+    def test_work_assignment_is_blocked_by_another_work_project_in_the_phase(self):
+        current = self._make_project(2, project_type='WORK', allows_multiple_enrollments=True)
+        other = self._make_project(2, project_type='WORK')
+        service = ProjectEnrollmentService(self.user, ProjectEnrollmentService.INDIVIDUAL)
+        beneficiary_id = self.beneficiary_uuids[0]
+        service.enroll_project({'ids': [beneficiary_id], 'project_id': str(other.pk)})
+
+        self.assertEqual(
+            [
+                str(pk) for pk in service.blocked_work_assignments(
+                    current, self.beneficiary_uuids,
+                ).values_list('beneficiary_id', flat=True)
+            ],
+            [str(beneficiary_id)],
+        )
+        self.assertFalse(service.blocked_work_assignments(other, self.beneficiary_uuids))
+        with self.assertRaisesRegex(ValueError, 'already attached to another project'):
+            service.enroll_project({'ids': [beneficiary_id], 'project_id': str(current.pk)})
+
+        other.project_type = 'TRAINING'
+        type(other).objects.filter(pk=other.pk).update(project_type=other.project_type)
+        self.assertFalse(service.blocked_work_assignments(current, self.beneficiary_uuids))
+        service.enroll_project({'ids': [beneficiary_id], 'project_id': str(current.pk)})
+
     def test_enroll_exactly_at_target_succeeds(self):
         project = self._make_project(target_beneficiaries=2)
         service = ProjectEnrollmentService(
