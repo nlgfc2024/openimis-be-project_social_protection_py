@@ -115,7 +115,7 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
 
     @registry.register_document
     class GroupProjectEnrollmentDocument(_ReportDocument):
-        """A household working on a sub-activity: its primary worker, days worked and worklog capture dates."""
+        """A household working on a sub-activity: its primary worker, days worked, paid days and worklog dates."""
         DASHBOARD_NAME = 'Household work'
 
         date_created = opensearch_fields.DateField()
@@ -141,6 +141,7 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
             'payment_provider_code': opensearch_fields.KeywordField(),
         })
         days_worked = opensearch_fields.IntegerField()
+        paid_days = opensearch_fields.FloatField()
         worklog_dates = opensearch_fields.DateField()
         last_worklog_date = opensearch_fields.DateField()
 
@@ -190,6 +191,9 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
 
         def prepare_days_worked(self, instance):
             return self._report_fields(instance)['days_worked']
+
+        def prepare_paid_days(self, instance):
+            return self._report_fields(instance)['paid_days']
 
         def prepare_worklog_dates(self, instance):
             return self._report_fields(instance)['worklog_dates']
