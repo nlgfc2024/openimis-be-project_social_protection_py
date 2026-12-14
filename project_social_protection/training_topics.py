@@ -125,7 +125,8 @@ def training_module_completion_for(enrollments):
     """training_module_completion for many enrollments of one model, in two queries.
 
     Returns {enrollment pk: per-module rows}; an enrollment on a project that is not a
-    Training has no rows. Each enrollment's project must be loaded or loadable.
+    Training has no rows. Each row's module carries its id, name and
+    minimum_attendance_percentage. Each enrollment's project must be loaded or loadable.
     """
     enrollments = [enrollment for enrollment in enrollments if enrollment.project.project_type == 'TRAINING']
     if not enrollments:
@@ -148,8 +149,10 @@ def training_module_completion_for(enrollments):
         modules = OrderedDict()
         for link in sheets.get(enrollment.project_id, []):
             activity = link.topic.activity
-            module = modules.setdefault(activity.pk, dict(module={'id': activity.pk, 'name': activity.name},
-                                                          ticked_topics=0, total_topics=0))
+            module = modules.setdefault(activity.pk, dict(
+                module={'id': activity.pk, 'name': activity.name,
+                        'minimum_attendance_percentage': activity.minimum_attendance_percentage},
+                ticked_topics=0, total_topics=0))
             module['total_topics'] += 1
             module['ticked_topics'] += link.sequence in ticked
         completion[enrollment.pk] = [{**module, 'percentage': 100 * module['ticked_topics'] / module['total_topics']}

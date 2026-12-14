@@ -1,3 +1,4 @@
+from decimal import Decimal
 from unittest.mock import patch
 
 import graphene
@@ -51,35 +52,49 @@ class TrainingCatalogueTest(ProjectDistrictScopeFixtures, TestCase):
         first.refresh_from_db()
         self.assertTrue(first.is_deleted)
         self.assertEqual(list(module.topics.filter(is_deleted=False).values_list('code', 'sequence')),
-                         [('E02', 1), ('E03', 2)])
+                         [('E02', 1), ('RM01', 2)])
         self.assertEqual(list(module.benefit_plans.values_list('pk', flat=True)), [self.group_plan.pk])
         self.assertEqual(module.name, 'Renamed module')
         self.assertEqual(first.history.first().is_deleted, True)
 
-    def test_reordering_and_swapping_codes_preserves_ids(self):
+    def test_reordering_keeps_existing_codes_and_ids(self):
         module = self.create()
         first, second = list(module.topics.all())
         self.service.save(module.name, [self.plan.pk], [
             {'id': second.pk, 'code': first.code, 'name': second.name},
             {'id': first.pk, 'code': second.code, 'name': first.name}], module.pk)
         self.assertEqual(list(module.topics.filter(is_deleted=False).values_list('pk', 'code', 'sequence')),
-                         [(second.pk, 'E01', 1), (first.pk, 'E02', 2)])
+                         [(second.pk, 'E02', 1), (first.pk, 'E01', 2)])
 
     def test_duplicate_module_names_empty_topics_and_missing_programmes(self):
         module = self.create()
         cases = [(module.name, [self.plan.pk], self.topics('B')),
                  ('Empty topics', [self.plan.pk], []), ('No programme', [], self.topics('B')),
-                 ('Blank name', [self.plan.pk], [{'code': ' ', 'name': 'Topic'}])]
+                 ('Blank topic name', [self.plan.pk], [{'name': ' '}])]
         for name, plans, topics in cases:
             with self.subTest(name=name), self.assertRaises(ValidationError):
                 self.service.save(name, plans, topics)
         self.assertEqual(ActivityTopic.objects.count(), 2)
 
-    def test_duplicate_topic_codes_in_request_or_other_module_are_rejected(self):
-        self.create()
-        for topics in ([{'code': 'A', 'name': 'One'}, {'code': 'A', 'name': 'Two'}], self.topics()):
-            with self.subTest(topics=topics), self.assertRaises(ValidationError):
-                self.service.save('Business', [self.plan.pk], topics)
+    def test_generates_codes_from_module_initials_and_skips_live_collisions(self):
+        topics = [{'name': 'First topic'}, {'name': 'Second topic'}]
+        for name, expected in [
+            ('Business Management', ['BM01', 'BM02']),
+            ('Entrepreneurship', ['E01', 'E02']),
+            ('Budget Management', ['BM03', 'BM04']),
+        ]:
+            with self.subTest(name=name):
+                module = self.service.save(name, [self.plan.pk], topics)
+                self.assertEqual(list(module.topics.values_list('code', flat=True)), expected)
+
+    def test_new_topic_does_not_reuse_deleted_number(self):
+        module = self.create()
+        first = module.topics.first()
+        self.service.save(module.name, [self.plan.pk], [{'id': first.pk, 'name': first.name}], module.pk)
+        self.service.save(module.name, [self.plan.pk], [
+            {'id': first.pk, 'name': first.name}, {'name': 'New topic'},
+        ], module.pk)
+        self.assertEqual(list(module.topics.filter(is_deleted=False).values_list('code', flat=True)), ['E01', 'E03'])
 
     def test_foreign_and_repeated_topic_ids_are_rejected_without_changes(self):
         module, other = self.create(), self.create('Business', 'B')
@@ -180,12 +195,13 @@ class TrainingCatalogueTest(ProjectDistrictScopeFixtures, TestCase):
     def test_graphql_mutation_contract_and_validation_messages(self):
         result = self.graphql('''mutation($input: CreateTrainingModuleInput!) {
           createTrainingModule(input: $input) {internalId clientMutationId}
-        }''', {'input': {'name': 'Business', 'programmeIds': [str(self.plan.pk)], 'topics': self.topics()}})
+        }''', {'input': {'name': 'Business', 'programmeIds': [str(self.plan.pk)], 'topics': [{'name': 'Idea'}]}})
         self.assertIsNone(result.errors, result.errors)
         created = result.data['createTrainingModule']
         journal = MutationLog.objects.get(pk=created['internalId'])
         self.assertEqual(journal.status, 2, journal.error)
         module = Activity.objects.get(name='Business')
+        self.assertEqual(module.topics.get().code, 'B01')
         result = self.graphql('''mutation($input: UpdateTrainingModuleInput!) {
           updateTrainingModule(input: $input) {internalId clientMutationId}
         }''', {'input': {'id': str(module.pk), 'name': 'Business',
@@ -194,7 +210,42 @@ class TrainingCatalogueTest(ProjectDistrictScopeFixtures, TestCase):
         journal = MutationLog.objects.get(pk=result.data['updateTrainingModule']['internalId'])
         self.assertEqual(journal.status, 1)
         self.assertIn('at least one topic', journal.error)
-        self.assertEqual(module.topics.filter(is_deleted=False).count(), 2)
+        self.assertEqual(module.topics.filter(is_deleted=False).count(), 1)
+
+    def test_minimum_attendance_defaults_to_80_and_blank_keeps_the_current_value(self):
+        module = self.create()
+        self.assertEqual(module.minimum_attendance_percentage, Decimal('80'))
+        module = self.service.save('Entrepreneurship', [self.plan.pk], self.topics(), module.pk, '90.5')
+        self.assertEqual(module.minimum_attendance_percentage, Decimal('90.5'))
+        module = self.service.save('Entrepreneurship', [self.plan.pk], self.topics(), module.pk)
+        module.refresh_from_db()
+        self.assertEqual(module.minimum_attendance_percentage, Decimal('90.50'))
+        self.assertEqual(module.history.first().minimum_attendance_percentage, Decimal('90.50'))
+
+    def test_minimum_attendance_outside_0_to_100_is_rejected_without_changes(self):
+        module = self.create()
+        for value in ('0', '-5', '100.01', '12.345', 'many', True):
+            with self.subTest(value=value), self.assertRaisesMessage(ValidationError, 'Minimum attendance'):
+                self.service.save('Renamed', [self.plan.pk], self.topics(), module.pk, value)
+        module.refresh_from_db()
+        self.assertEqual((module.name, module.minimum_attendance_percentage), ('Entrepreneurship', Decimal('80')))
+        self.assertEqual(self.service.save('Entrepreneurship', [self.plan.pk], self.topics(), module.pk, 100)
+                         .minimum_attendance_percentage, Decimal('100'))
+
+    def test_graphql_saves_and_reads_minimum_attendance(self):
+        result = self.graphql('''mutation($input: CreateTrainingModuleInput!) {
+          createTrainingModule(input: $input) {internalId}
+        }''', {'input': {
+            'name': 'Business', 'programmeIds': [str(self.plan.pk)], 'topics': self.topics(),
+            'minimumAttendancePercentage': '90'}})
+        self.assertIsNone(result.errors, result.errors)
+        journal = MutationLog.objects.get(pk=result.data['createTrainingModule']['internalId'])
+        self.assertEqual(journal.status, 2, journal.error)
+        result = self.graphql('''{ trainingModule(name: "Business") { edges { node {
+          name minimumAttendancePercentage } } } }''')
+        self.assertIsNone(result.errors, result.errors)
+        self.assertEqual(result.data['trainingModule']['edges'][0]['node'],
+                         {'name': 'Business', 'minimumAttendancePercentage': '90.00'})
 
     def test_graphql_reads_and_writes_reject_missing_rights(self):
         for user in (AnonymousUser(), self.reader):

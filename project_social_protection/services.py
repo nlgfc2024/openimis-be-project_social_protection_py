@@ -1,3 +1,4 @@
+from copy import copy
 import logging
 import uuid
 
@@ -120,8 +121,32 @@ class ProjectService(BaseService):
                 raise ValidationError(_(
                     "A completed training of a programme that disqualifies participants cannot be reopened."
                 ))
+            allowed_transitions = {
+                (ProjectStatus.IN_PROGRESS, ProjectStatus.COMPLETED),
+                (ProjectStatus.COMPLETED, ProjectStatus.IN_PROGRESS),
+            }
+            if (project.status, status) not in allowed_transitions:
+                raise ValidationError(_('A training can only be completed manually after attendance has started.'))
             completing = disqualifying and project.status != ProjectStatus.COMPLETED \
                 and status == ProjectStatus.COMPLETED
+        if project.project_type == 'TRAINING':
+            proposed = copy(project)
+            date_fields = ('session_start_date', 'session_end_date')
+            for field_name in date_fields:
+                if field_name in obj_data:
+                    setattr(proposed, field_name, Project._meta.get_field(field_name).to_python(obj_data[field_name]))
+            if any(getattr(project, name) != getattr(proposed, name) for name in date_fields):
+                BenefitPlan.objects.select_for_update().only('pk').get(pk=project.benefit_plan_id)
+                for enrollment_type in (ProjectEnrollmentService.INDIVIDUAL, ProjectEnrollmentService.GROUP):
+                    service = ProjectEnrollmentService(self.user, enrollment_type)
+                    assigned = service.config['enrollment_model'].objects.filter(
+                        project=project, is_deleted=False,
+                    ).values(service.config['fk_field'])
+                    if service.assignment_conflicts(proposed, assigned).exists():
+                        raise ValidationError(_(
+                            'These dates conflict with another training assignment for an enrolled beneficiary in this programme.'
+                        ))
+
         return self._save_project(obj_data, project, disqualify=completing)
 
     def _save_project(self, data, project=None, disqualify=False):
@@ -129,6 +154,8 @@ class ProjectService(BaseService):
         try:
             with transaction.atomic():
                 topics = prepare_training_topics(data, project)
+                if project is None and data.get('project_type') == 'TRAINING':
+                    data['status'] = ProjectStatus.INITIATED
                 result = getattr(super(), operation)(data)
                 if result['success']:
                     saved = Project.objects.get(pk=result['data']['id'])
@@ -153,6 +180,8 @@ class ProjectService(BaseService):
         validate_destination(self.user, {}, obj_)
         self.validation_class.validate_undo_delete(obj_data)
         obj_.is_deleted = False
+        if obj_.project_type == 'TRAINING' and obj_.status == ProjectStatus.PREPARATION:
+            obj_.status = ProjectStatus.INITIATED
         obj_.save(user=self.user)
         return {
             "success": True,
@@ -229,6 +258,42 @@ class ProjectEnrollmentService:
         self.enrollment_type = enrollment_type
         self.config = self.CONFIGS[enrollment_type]
 
+    def assignment_conflicts(self, project, beneficiary_ids):
+        conflicts = self.config['enrollment_model'].objects.filter(
+            **{f"{self.config['fk_field']}__in": beneficiary_ids},
+            is_deleted=False,
+            project__is_deleted=False,
+            project__project_type=project.project_type,
+            project__benefit_plan_id=project.benefit_plan_id,
+        ).exclude(project_id=project.pk)
+
+        if project.project_type == 'TRAINING' and project.session_start_date and project.session_end_date:
+            # Endpoints are inclusive. Undated trainings cannot be confirmed as separate.
+            conflicts = conflicts.filter(
+                Q(project__session_start_date__isnull=True)
+                | Q(project__session_end_date__isnull=True)
+                | Q(
+                    project__session_start_date__lte=project.session_end_date,
+                    project__session_end_date__gte=project.session_start_date,
+                )
+            )
+        return conflicts
+
+    def blocked_assignments(self, project, beneficiary_ids):
+        candidates = self.config['beneficiary_model'].get_queryset(None, self.user).filter(
+            pk__in=beneficiary_ids,
+            is_deleted=False,
+            status=BeneficiaryStatus.ACTIVE,
+            benefit_plan_id=project.benefit_plan_id,
+        ).values('pk')
+        fk_field = self.config['fk_field']
+        assigned_here = self.config['enrollment_model'].objects.filter(
+            project=project, is_deleted=False,
+        ).values(fk_field)
+        return self.assignment_conflicts(project, candidates).exclude(
+            **{f'{fk_field}__in': assigned_here},
+        )
+
     def _describe_enrollment_conflict(self, enrollment):
         """Return a user-facing description without exposing internal UUIDs."""
         if self.enrollment_type == self.INDIVIDUAL:
@@ -257,6 +322,12 @@ class ProjectEnrollmentService:
         # Lock the project row for the duration so concurrent enrolls of the same
         # project serialize (avoids the read-then-write race on the exclusive-enroll check).
         project = authorized_project(self.user, project_id)
+        if project.project_type == 'TRAINING' and project.status not in (
+            ProjectStatus.INITIATED, ProjectStatus.IN_PROGRESS,
+        ):
+            raise ValidationError(_('Beneficiaries can only be assigned to an initiated or in-progress training.'))
+        # Serialize assignment checks across projects in this Benefit Plan.
+        BenefitPlan.objects.select_for_update().only('pk').get(pk=project.benefit_plan_id)
         enrollment_model = self.config['enrollment_model']
         fk_field = self.config['fk_field']
 
@@ -316,14 +387,10 @@ class ProjectEnrollmentService:
             }
             raise ValueError(msg)
 
-        if not project.allows_multiple_enrollments and to_enroll:
-            already_enrolled_elsewhere = enrollment_model.objects.filter(
-                **{f'{fk_field}__in': to_enroll},
-                is_deleted=False,
-            ).exclude(
-                project_id=project_id
-            ).select_related(
-                'project', *self.config['select_related']
+        if to_enroll:
+            conflicts = self.assignment_conflicts(project, to_enroll)
+            already_enrolled_elsewhere = conflicts.select_related(
+                'project', *self.config['select_related'],
             ).order_by('project__name')
             if already_enrolled_elsewhere:
                 visible_projects = set(Project.get_queryset(None, self.user).filter(
@@ -331,10 +398,17 @@ class ProjectEnrollmentService:
                 ).values_list('pk', flat=True))
                 if any(row.project_id not in visible_projects for row in already_enrolled_elsewhere):
                     raise ValueError(_("Cannot assign beneficiaries: an existing project assignment conflicts."))
-                msg = _(
-                    "Cannot assign %(label)s because they are already attached "
-                    "to another project in this phase: %(conflicts)s."
-                ) % {
+                if project.project_type == 'TRAINING':
+                    message = _(
+                        "Cannot assign %(label)s because they are already assigned to another "
+                        "training in this programme with overlapping or incomplete session dates: %(conflicts)s."
+                    )
+                else:
+                    message = _(
+                        "Cannot assign %(label)s because they are already attached "
+                        "to another project in this phase: %(conflicts)s."
+                    )
+                msg = message % {
                     'label': self.config['error_label'],
                     'conflicts': '; '.join(
                         self._describe_enrollment_conflict(enrollment)
@@ -398,9 +472,11 @@ class ProjectEnrollmentService:
         if enrollment_ids - valid_enrollment_ids:
             raise PermissionDenied(_("unauthorized"))
 
-        if any(enrollment.project.project_type == 'TRAINING' and enrollment.project.status != 'IN_PROGRESS'
+        if any(enrollment.project.project_type == 'TRAINING' and enrollment.project.status not in (
+                   ProjectStatus.INITIATED, ProjectStatus.IN_PROGRESS,
+               )
                for enrollment in enrollment_map.values()):
-            raise ValidationError(_('Training attendance can only be recorded while IN_PROGRESS.'))
+            raise ValidationError(_('Training attendance can only be recorded while IN_PROGRESS or INITIATED.'))
 
         supplied_ids = {entry['id'] for entry in time_entries_data if entry.get('id')}
         existing_entries = {
@@ -504,3 +580,11 @@ class ProjectEnrollmentService:
             user=self.user,
             include_deleted=True,
         )
+        started_projects = {}
+        for entry in time_entries_data:
+            project = enrollment_map[str(entry['enrollment_id'])].project
+            if project.project_type == 'TRAINING' and project.status == ProjectStatus.INITIATED:
+                started_projects[project.pk] = project
+        for project in started_projects.values():
+            project.status = ProjectStatus.IN_PROGRESS
+            project.save(user=self.user)
