@@ -9,6 +9,7 @@ from project_social_protection.models import (
     Activity, GroupBeneficiaryProjectEnrollment, GroupBeneficiaryProjectTimeEntry, Project,
 )
 from project_social_protection.reporting import enrolment_fields, project_fields, user_name
+from social_protection.reporting import completed_years
 from social_protection.models import BenefitPlan, GroupBeneficiary
 
 
@@ -48,7 +49,7 @@ class ProjectReportFieldsTest(TestCase):
         group_beneficiary.save(username=cls.user.username)
         cls.enrolment = GroupBeneficiaryProjectEnrollment(group_beneficiary=group_beneficiary, project=cls.project)
         cls.enrolment.save(username=cls.user.username)
-        for day, percent in ((1, 100), (2, 0)):
+        for day, percent in ((1, 100), (2, 0), (3, 50)):
             GroupBeneficiaryProjectTimeEntry(enrollment=cls.enrolment, day_number=day,
                                              percent_complete=percent).save(username=cls.user.username)
 
@@ -72,11 +73,19 @@ class ProjectReportFieldsTest(TestCase):
         self.assertEqual(fields["household"], {"code": "PHH", "form_number": "F-9"})
         self.assertEqual((fields["primary_worker"]["gender"], fields["primary_worker"]["age_group"]),
                          ("Female", "Elderly (above 60)"))
-        self.assertEqual(fields["days_worked"], 1)
+        self.assertEqual((fields["days_worked"], fields["paid_days"]), (2, 1.5))
         captured = GroupBeneficiaryProjectTimeEntry.objects.get(enrollment=self.enrolment, day_number=1).date_created
-        self.assertEqual(fields["worklog_dates"], [captured.date()])
-        self.assertEqual(fields["last_worklog_date"], captured.date())
+        self.assertEqual(fields["worklog_dates"], sorted({captured.date(), *[
+            entry.date_created.date() for entry in GroupBeneficiaryProjectTimeEntry.objects.filter(
+                enrollment=self.enrolment)]}))
+        self.assertEqual(fields["last_worklog_date"], fields["worklog_dates"][-1])
 
     def test_a_user_without_names_is_shown_by_login(self):
         self.assertIsNone(user_name(None))
         self.assertTrue(user_name(self.user))
+
+    def test_ages_default_to_the_enrolment_date(self):
+        worker = enrolment_fields(self.enrolment)["primary_worker"]
+
+        self.assertEqual(worker["age"], completed_years(date(1960, 1, 1), self.enrolment.date_created.date()))
+
