@@ -75,7 +75,10 @@ def enrolment_fields(enrolment, on=None):
 
     Worklogs have a day number but no worked date, so the capture dates stand in for when the household worked;
     a dashboard counts a household as working in a payment cycle when a worklog was captured within its dates.
+    ``days_worked`` counts days with any attendance; ``paid_days`` adds up the completion (3 days at 50% = 1.5),
+    which is what the timesheet pays. Ages are taken on ``on``, by default the enrolment date.
     """
+    on = on or (enrolment.date_created.date() if enrolment.date_created else None)
     project = enrolment.project
     group = enrolment.group_beneficiary.group
     worker = primary_worker(group)
@@ -87,6 +90,7 @@ def enrolment_fields(enrolment, on=None):
         "household": {"code": group.code, "form_number": _form_number(group, worker) or group.code},
         "primary_worker": worker_fields(worker, on),
         "days_worked": sum(1 for entry in entries if entry.percent_complete > 0),
+        "paid_days": sum(entry.percent_complete for entry in entries) / 100,
         "worklog_dates": dates,
         "last_worklog_date": dates[-1] if dates else None,
     }
