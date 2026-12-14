@@ -30,10 +30,10 @@ _MUTATION_MODULE = "project_social_protection"
 
 
 def generate_project_name(hotspot, activity, benefit_plan, known_place):
-    """Return ``Hotspot-Activity-Program[- Known place]``."""
+    """Return ``Hotspot-Activity abbreviation-Program[- Known place]``."""
     parts = [p for p in (
         getattr(hotspot, 'name', None),
-        getattr(activity, 'name', None),
+        getattr(activity, 'abbreviation', None) or getattr(activity, 'name', None),
         getattr(benefit_plan, 'name', None),
     ) if p]
     name = '-'.join(parts)

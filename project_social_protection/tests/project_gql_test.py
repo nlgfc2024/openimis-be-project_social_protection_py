@@ -179,6 +179,18 @@ class ProjectsGQLTest(PatchedOpenIMISGraphQLTestCase):
         self.assertIn("Village Health Project A", returned_names)
         self.assertNotIn("Village Health Project B", returned_names)
 
+    def test_generated_project_name_uses_activity_abbreviation_with_name_fallback(self):
+        self.activity.abbreviation = 'CO'
+        self.assertEqual(
+            generate_project_name(None, self.activity, self.benefit_plan, None),
+            f'CO-{self.benefit_plan.name}',
+        )
+        self.activity.abbreviation = ''
+        self.assertEqual(
+            generate_project_name(None, self.activity, self.benefit_plan, None),
+            f'{self.activity.name}-{self.benefit_plan.name}',
+        )
+
     def test_create_project_mutation_success(self):
         mutation = """
         mutation CreateProject($input: CreateProjectMutationInput!) {

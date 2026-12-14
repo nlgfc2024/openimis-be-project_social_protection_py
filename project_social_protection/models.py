@@ -28,6 +28,7 @@ DEFAULT_MINIMUM_ATTENDANCE_PERCENTAGE = Decimal('80')
 
 class Activity(core_models.HistoryBusinessModel):
     name = models.CharField(max_length=255, null=False, db_index=True)
+    abbreviation = models.CharField(max_length=16, blank=True, default='', db_index=True)
     benefit_plans = models.ManyToManyField('social_protection.BenefitPlan', blank=True,
                                          related_name='training_modules')
     # Training modules only: the attendance a participant needs in this module, as a
@@ -37,8 +38,18 @@ class Activity(core_models.HistoryBusinessModel):
         validators=[MinValueValidator(Decimal('0.01')), MaxValueValidator(Decimal('100'))])
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["name"], condition=models.Q(is_deleted=False),
-                                               name="uniq_live_activity_name")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["name"],
+                condition=models.Q(is_deleted=False),
+                name="uniq_live_activity_name",
+            ),
+            models.UniqueConstraint(
+                fields=["abbreviation"],
+                condition=models.Q(is_deleted=False) & ~models.Q(abbreviation=""),
+                name="uniq_live_activity_abbreviation",
+            ),
+        ]
         db_table = "social_protection_activity"
         verbose_name = "Activity"
         verbose_name_plural = "Activities"

@@ -139,11 +139,18 @@ class GroupBeneficiaryProjectEnrollmentGQLType(ProjectReadScopeMixin, DjangoObje
 
 
 class ActivityFilter(django_filters.FilterSet):
+    search = django_filters.CharFilter(method='filter_search')
+
+    def filter_search(self, queryset, name, value):
+        return queryset.filter(Q(name__icontains=value) | Q(abbreviation__icontains=value))
+
     class Meta:
         model = Activity
         fields = {
             "id": ["exact"],
             "benefit_plans__id": ["exact"],
+            "abbreviation": ["exact", "iexact", "startswith", "istartswith",
+                             "contains", "icontains"],
             "name": ["exact", "iexact", "startswith", "istartswith",
                      "contains", "icontains"],
             "date_created": ["exact", "lt", "lte", "gt", "gte"],
