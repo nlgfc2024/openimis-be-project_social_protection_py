@@ -55,7 +55,7 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
     @registry.register_document
     class ProjectDocument(_ReportDocument):
         """A sub-activity (WORK project) or training, with its sector, place, staff and enrolled households."""
-        DASHBOARD_NAME = 'Sub-activities'
+        DASHBOARD_NAME = 'Beneficiary'
 
         code = opensearch_fields.KeywordField()
         name = opensearch_fields.KeywordField()
@@ -117,7 +117,7 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
     @registry.register_document
     class GroupProjectEnrollmentDocument(_ReportDocument):
         """A household working on a sub-activity: its primary worker, days worked, paid days and worklog dates."""
-        DASHBOARD_NAME = 'Household work'
+        DASHBOARD_NAME = 'Beneficiary'
 
         date_created = opensearch_fields.DateField()
         benefit_plan = _named()
@@ -131,13 +131,9 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
             'code': opensearch_fields.KeywordField(), 'form_number': opensearch_fields.KeywordField(),
         })
         primary_worker = opensearch_fields.ObjectField(properties={
-            'first_name': opensearch_fields.KeywordField(),
-            'last_name': opensearch_fields.KeywordField(),
             'gender': opensearch_fields.KeywordField(),
-            'dob': opensearch_fields.DateField(),
             'age': opensearch_fields.IntegerField(),
             'age_group': opensearch_fields.KeywordField(),
-            'national_id': opensearch_fields.KeywordField(),
             'has_kyc': opensearch_fields.BooleanField(),
             'payment_provider_code': opensearch_fields.KeywordField(),
         })
