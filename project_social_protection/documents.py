@@ -14,6 +14,7 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
     from opensearch_reports.service import BaseSyncDocument
     from django_opensearch_dsl import fields as opensearch_fields
     from django_opensearch_dsl.registries import registry
+    from individual.models import Group, GroupIndividual, Individual
     from social_protection.models import BenefitPlan, GroupBeneficiary
     from project_social_protection.models import (
         Activity, GroupBeneficiaryProjectEnrollment, GroupBeneficiaryProjectTimeEntry, Project,
@@ -152,7 +153,9 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
 
         class Django:
             model = GroupBeneficiaryProjectEnrollment
-            related_models = [Project, GroupBeneficiary, GroupBeneficiaryProjectTimeEntry]
+            # The household's members and primary worker too, as for the group_beneficiary index
+            related_models = [Project, GroupBeneficiary, GroupBeneficiaryProjectTimeEntry, Group, GroupIndividual,
+                              Individual]
             fields = ['id']
             queryset_pagination = 5000
 
@@ -169,6 +172,14 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
                 return GroupBeneficiaryProjectEnrollment.objects.filter(group_beneficiary=related_instance)
             if isinstance(related_instance, GroupBeneficiaryProjectTimeEntry):
                 return GroupBeneficiaryProjectEnrollment.objects.filter(pk=related_instance.enrollment_id)
+            if isinstance(related_instance, Group):
+                return GroupBeneficiaryProjectEnrollment.objects.filter(group_beneficiary__group=related_instance)
+            if isinstance(related_instance, GroupIndividual):
+                return GroupBeneficiaryProjectEnrollment.objects.filter(
+                    group_beneficiary__group_id=related_instance.group_id)
+            if isinstance(related_instance, Individual):
+                return GroupBeneficiaryProjectEnrollment.objects.filter(
+                    group_beneficiary__group__groupindividuals__individual=related_instance)
 
         def compute_report_fields(self, instance):
             return enrolment_fields(instance)
